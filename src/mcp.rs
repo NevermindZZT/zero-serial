@@ -1,5 +1,5 @@
 use crate::daemon::Daemon;
-use crate::ipc::decode_text_or_hex;
+use crate::ipc::{decode_verbatim_or_hex, escape_newline, unescape_text};
 use crate::logging;
 use crate::model::SerialProfile;
 use anyhow::{bail, Context, Result};
@@ -118,7 +118,7 @@ async fn handle_mcp(
                 Json(json!({
                     "jsonrpc": "2.0",
                     "id": request.id,
-                    "error": {"code": -32600, "message": error.to_string()}
+                    "error": {"code": -32600, "message": format!("{error:#}")}
                 })),
             )
                 .into_response();
@@ -140,7 +140,7 @@ async fn handle_mcp(
         "tools/list" => Ok(json!({"tools": tool_definitions()})),
         "tools/call" => match call_tool(&state.daemon, request.params).await {
             Ok(value) => Ok(tool_result(value, false)),
-            Err(error) => Ok(tool_result(json!({"error": error.to_string()}), true)),
+            Err(error) => Ok(tool_result(json!({"error": format!("{error:#}")}), true)),
         },
         "notifications/initialized" => Ok(json!({})),
         _ => Err(anyhow::anyhow!("method not found: {}", request.method)),
@@ -151,7 +151,7 @@ async fn handle_mcp(
         Err(error) => json!({
             "jsonrpc": "2.0",
             "id": id,
-            "error": {"code": -32601, "message": error.to_string()}
+            "error": {"code": -32601, "message": format!("{error:#}")}
         }),
     };
     Json(response).into_response()
@@ -188,9 +188,40 @@ async fn call_tool(daemon: &Daemon, params: Option<Value>) -> Result<Value> {
         "get_status" => Ok(serde_json::to_value(daemon.status(&session).await?)?),
         "connect" => {
             let profile = profile_from_args(daemon, &args).await?;
-            Ok(serde_json::to_value(
-                daemon.connect(Some(session), profile).await?,
-            )?)
+            let port_copy = profile.port.clone();
+            let profile_name = profile.name.clone();
+            let nl_escaped = escape_newline(&profile.newline);
+            match daemon.connect(Some(session), profile).await {
+                Ok(status) => {
+                    let mut val = serde_json::to_value(status)?;
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("profile".to_string(), json!(profile_name));
+                        obj.insert("newline".to_string(), json!(nl_escaped));
+                    }
+                    Ok(val)
+                }
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    if msg.to_ascii_lowercase().contains("access denied")
+                        || msg.to_ascii_lowercase().contains("busy")
+                    {
+                        let holders: Vec<u32> = crate::instance::list_active_instances()
+                            .into_iter()
+                            .filter(|i| {
+                                !i.is_self
+                                    && i.port
+                                        .as_deref()
+                                        .is_some_and(|p| p.eq_ignore_ascii_case(&port_copy))
+                            })
+                            .map(|i| i.pid)
+                            .collect();
+                        if !holders.is_empty() {
+                            bail!("{msg} [zero-serial PID(s) holding {port_copy}: {holders:?}]");
+                        }
+                    }
+                    Err(err)
+                }
+            }
         }
         "disconnect" => {
             daemon.disconnect(&session).await?;
@@ -199,10 +230,29 @@ async fn call_tool(daemon: &Daemon, params: Option<Value>) -> Result<Value> {
         "send" => {
             let data = string_arg(&args, "data").unwrap_or_default();
             let hex_mode = bool_arg(&args, "hex_mode").unwrap_or(false);
-            let newline = string_arg(&args, "newline").unwrap_or_default();
-            let payload = decode_text_or_hex(&data, hex_mode, &newline)?;
+            let explicit_newline = string_arg(&args, "newline");
+            let session_newline = daemon
+                .session(&session)
+                .await
+                .ok()
+                .map(|s| s.profile().newline.clone());
+            let config = daemon.config_snapshot().await;
+            let effective_newline = resolve_send_newline(
+                &data,
+                hex_mode,
+                explicit_newline.as_deref(),
+                session_newline.as_deref(),
+                &config.serial.newline,
+            );
+            let mut payload = decode_verbatim_or_hex(&data, hex_mode, "")?;
+            payload.extend_from_slice(effective_newline.as_bytes());
             let sent = daemon.send(&session, payload.into()).await?;
-            Ok(json!({"sent_bytes": sent, "session": session, "hex_mode": hex_mode}))
+            Ok(json!({
+                "sent_bytes": sent,
+                "session": session,
+                "hex_mode": hex_mode,
+                "newline": escape_newline(&effective_newline)
+            }))
         }
         "read" => {
             let config = daemon.config_snapshot().await;
@@ -234,7 +284,8 @@ async fn call_tool(daemon: &Daemon, params: Option<Value>) -> Result<Value> {
             let command = config
                 .quick_command(&command_name)
                 .ok_or_else(|| anyhow::anyhow!("quick command not found: {command_name}"))?;
-            let payload = decode_text_or_hex(&command.data, command.hex_mode, &command.newline)?;
+            let payload =
+                decode_verbatim_or_hex(&command.data, command.hex_mode, &command.newline)?;
             let sent = daemon.send(&session, payload.into()).await?;
             Ok(json!({"sent_bytes": sent, "name": command_name}))
         }
@@ -274,48 +325,98 @@ async fn call_tool(daemon: &Daemon, params: Option<Value>) -> Result<Value> {
     }
 }
 
+fn normalize_mcp_newline(nl: &str) -> String {
+    let trimmed = nl.trim();
+    if trimmed.eq_ignore_ascii_case("cr") {
+        return "\r".to_string();
+    }
+    if trimmed.eq_ignore_ascii_case("lf") {
+        return "\n".to_string();
+    }
+    if trimmed.eq_ignore_ascii_case("crlf") {
+        return "\r\n".to_string();
+    }
+    if trimmed.eq_ignore_ascii_case("none") {
+        return String::new();
+    }
+    let once = unescape_text(nl);
+    // Also recover double-escaped newline sequences from MCP clients (e.g. JSON "\\\\r" -> "\\r").
+    match once.as_str() {
+        r"\r" => "\r".to_string(),
+        r"\n" => "\n".to_string(),
+        r"\r\n" => "\r\n".to_string(),
+        r"\t" => "\t".to_string(),
+        _ => once,
+    }
+}
+
+fn resolve_send_newline(
+    data: &str,
+    hex_mode: bool,
+    explicit_newline: Option<&str>,
+    session_newline: Option<&str>,
+    default_newline: &str,
+) -> String {
+    if let Some(nl) = explicit_newline {
+        return normalize_mcp_newline(nl);
+    }
+    if hex_mode || data.is_empty() {
+        return String::new();
+    }
+    if data
+        .bytes()
+        .last()
+        .is_some_and(|b| b == b'\r' || b == b'\n' || (b < 0x20 && b != b'\t'))
+    {
+        return String::new();
+    }
+    if let Some(nl) = session_newline.filter(|s| !s.is_empty()) {
+        return normalize_mcp_newline(nl);
+    }
+    if !default_newline.is_empty() {
+        return normalize_mcp_newline(default_newline);
+    }
+    "\r\n".to_string()
+}
+
 async fn profile_from_args(daemon: &Daemon, args: &Value) -> Result<SerialProfile> {
+    let config = daemon.config_snapshot().await;
     if let Some(name) = string_arg(args, "profile") {
-        let config = daemon.config_snapshot().await;
         return config
             .profile(&name)
             .ok_or_else(|| anyhow::anyhow!("profile not found: {name}"));
     }
     let port = string_arg(args, "port").ok_or_else(|| anyhow::anyhow!("port is required"))?;
-    let mut profile = SerialProfile::default();
-    profile.name = "mcp".to_string();
-    profile.port = port;
-    let baudrate = optional_u64_arg(args, "baudrate")?.unwrap_or(115_200);
-    profile.baudrate =
-        u32::try_from(baudrate).map_err(|_| anyhow::anyhow!("baudrate is out of range"))?;
-    if profile.baudrate == 0 {
-        bail!("baudrate must be positive");
+    let mut profile = config.serial.to_profile("mcp", port);
+    if let Some(baudrate) = optional_u64_arg(args, "baudrate")? {
+        profile.baudrate =
+            u32::try_from(baudrate).map_err(|_| anyhow::anyhow!("baudrate is out of range"))?;
+        if profile.baudrate == 0 {
+            bail!("baudrate must be positive");
+        }
     }
-    let bytesize = optional_u64_arg(args, "bytesize")?.unwrap_or(8);
-    profile.bytesize =
-        u8::try_from(bytesize).map_err(|_| anyhow::anyhow!("bytesize is out of range"))?;
-    if !matches!(profile.bytesize, 5..=8) {
-        bail!("bytesize must be between 5 and 8");
+    if let Some(bytesize) = optional_u64_arg(args, "bytesize")? {
+        profile.bytesize =
+            u8::try_from(bytesize).map_err(|_| anyhow::anyhow!("bytesize is out of range"))?;
+        if !matches!(profile.bytesize, 5..=8) {
+            bail!("bytesize must be between 5 and 8");
+        }
     }
-    let stopbits = args
-        .get("stopbits")
-        .map(|value| {
-            value
-                .as_f64()
-                .ok_or_else(|| anyhow::anyhow!("stopbits must be a number"))
-        })
-        .transpose()?
-        .unwrap_or(1.0);
-    if !stopbits.is_finite()
-        || ((stopbits - 1.0).abs() > f64::EPSILON && (stopbits - 2.0).abs() > f64::EPSILON)
-    {
-        bail!("stopbits must be 1 or 2");
+    if let Some(value) = args.get("stopbits") {
+        let stopbits = value
+            .as_f64()
+            .ok_or_else(|| anyhow::anyhow!("stopbits must be a number"))?;
+        if !stopbits.is_finite()
+            || ((stopbits - 1.0).abs() > f64::EPSILON && (stopbits - 2.0).abs() > f64::EPSILON)
+        {
+            bail!("stopbits must be 1 or 2");
+        }
+        profile.stopbits = if (stopbits - 1.0).abs() < f64::EPSILON {
+            1.0
+        } else {
+            2.0
+        };
     }
-    profile.stopbits = if (stopbits - 1.0).abs() < f64::EPSILON {
-        1.0
-    } else {
-        2.0
-    };
     if let Some(value) = string_arg(args, "parity") {
         profile.parity = serde_json::from_value(Value::String(value))?;
     }
@@ -326,7 +427,7 @@ async fn profile_from_args(daemon: &Daemon, args: &Value) -> Result<SerialProfil
         profile.encoding = value;
     }
     if let Some(value) = string_arg(args, "newline") {
-        profile.newline = value;
+        profile.newline = normalize_mcp_newline(&value);
     }
     Ok(profile)
 }
@@ -386,7 +487,7 @@ fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "connect",
-            "Open a serial session",
+            "Open a serial session by saved profile or explicit port settings; reports detailed OS cause if busy/missing",
             object_schema(
                 &[
                     ("session", "string"),
@@ -410,7 +511,7 @@ fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "send",
-            "Send text or hexadecimal bytes",
+            "Send text verbatim (UTF-8, NO backslash unescaping on `data` so `\\t`, `\\n`, `\\\\`, Windows paths, awk/printf stay intact) or hex bytes (`hex_mode=true` for control bytes like `03`/`09`/`0d`). `newline` supports `\\r`, `\\n`, `\\r\\n`, `CR`, `LF`, `CRLF`, `\"\"`; when omitted in text mode, appends session/config newline (or \"\\r\\n\") unless `data` ends with CR/LF/control byte.",
             object_schema(
                 &[
                     ("session", "string"),
@@ -446,17 +547,17 @@ fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "log_path",
-            "Return the binary capture path",
+            "Return the active session log file path (.log or .zstlog)",
             object_schema(&[("session", "string")], &[]),
         ),
         tool(
             "read_log_tail",
-            "Read a bounded tail of binary capture records",
+            "Read bounded tail lines/records from the active .log or .zstlog file",
             object_schema(&[("session", "string"), ("lines", "integer")], &[]),
         ),
         tool(
             "save_log",
-            "Return or copy the binary capture file",
+            "Flush and return or copy the active session log file",
             object_schema(&[("session", "string"), ("path", "string")], &[]),
         ),
     ]
@@ -526,6 +627,90 @@ mod tests {
         assert_eq!(
             reloaded.service.mcp_token.as_deref(),
             Some("fixed-ascii-token-123")
+        );
+    }
+
+    #[test]
+    fn resolves_send_newline_smartly_for_omitted_and_explicit_values() {
+        use super::resolve_send_newline;
+
+        assert_eq!(
+            resolve_send_newline("getprop", false, None, Some("\r"), "\r\n"),
+            "\r"
+        );
+        assert_eq!(
+            resolve_send_newline("getprop", false, None, None, "\r\n"),
+            "\r\n"
+        );
+        assert_eq!(
+            resolve_send_newline("getprop\n", false, None, Some("\r"), "\r\n"),
+            ""
+        );
+        assert_eq!(
+            resolve_send_newline("\x03", false, None, Some("\r"), "\r\n"),
+            ""
+        );
+        assert_eq!(
+            resolve_send_newline("01 02", true, None, Some("\r"), "\r\n"),
+            ""
+        );
+        assert_eq!(
+            resolve_send_newline("getprop", false, Some(""), Some("\r"), "\r\n"),
+            ""
+        );
+        assert_eq!(
+            resolve_send_newline("getprop", false, Some("\r"), Some("\n"), "\r\n"),
+            "\r"
+        );
+        assert_eq!(
+            resolve_send_newline("getprop", false, Some(r"\r"), Some("\n"), "\r\n"),
+            "\r"
+        );
+        assert_eq!(
+            resolve_send_newline("getprop", false, Some(r"\\r"), Some("\n"), "\r\n"),
+            "\r"
+        );
+        assert_eq!(
+            resolve_send_newline("getprop", false, Some("CR"), Some("\n"), "\r\n"),
+            "\r"
+        );
+        assert_eq!(
+            resolve_send_newline("getprop", false, Some("CRLF"), Some("\n"), "\r\n"),
+            "\r\n"
+        );
+    }
+
+    #[test]
+    fn mcp_send_text_preserves_backslashes_and_escapes_verbatim() {
+        use super::decode_verbatim_or_hex;
+
+        let p1 = decode_verbatim_or_hex(r"echo S\tT\\U", false, "").unwrap();
+        assert_eq!(p1, br"echo S\tT\\U");
+
+        let p2 = decode_verbatim_or_hex(r"echo N1\nN2", false, "").unwrap();
+        assert_eq!(p2, br"echo N1\nN2");
+
+        let p3 = decode_verbatim_or_hex(r"C:\temp\awk -F'\t'", false, "").unwrap();
+        assert_eq!(p3, br"C:\temp\awk -F'\t'");
+    }
+
+    #[tokio::test]
+    async fn mcp_connect_preserves_detailed_root_cause_error() {
+        let daemon = Daemon::with_config_path(Config::default(), None);
+        let err = call_tool(
+            &daemon,
+            Some(json!({
+                "name": "connect",
+                "arguments": {"port": "COM254", "baudrate": 115200}
+            })),
+        )
+        .await
+        .unwrap_err();
+        let full = format!("{err:#}");
+        assert!(full.contains("COM254"), "unexpected error: {full}");
+        assert!(
+            full.contains("not found") || full.contains("cannot find") || full.contains("os error"),
+            "missing detailed OS error reason: {full}"
         );
     }
 }

@@ -293,7 +293,7 @@ async fn handle_client(stream: TcpStream, daemon: Arc<Daemon>, token: String) ->
                     _ => {
                         let response = match dispatch(&daemon, request).await {
                             Ok(result) => response_ok(request_id, result),
-                            Err(error) => response_error(request_id, error.to_string()),
+                            Err(error) => response_error(request_id, format!("{error:#}")),
                         };
                         write_response(&mut writer, response).await?;
                     }
@@ -414,7 +414,7 @@ async fn dispatch(daemon: &Daemon, request: IpcRequest) -> Result<Value> {
             let command = config
                 .quick_command(&name)
                 .ok_or_else(|| anyhow::anyhow!("quick command not found: {name}"))?;
-            let data = decode_text_or_hex(&command.data, command.hex_mode, &command.newline)?;
+            let data = decode_verbatim_or_hex(&command.data, command.hex_mode, &command.newline)?;
             let sent = daemon.send(&session, data.into()).await?;
             Ok(json!({"sent_bytes": sent, "name": command.name}))
         }
@@ -467,17 +467,33 @@ pub fn decode_payload(request: &IpcRequest) -> Result<Bytes> {
 
 pub fn decode_text_or_hex(data: &str, hex_mode: bool, newline: &str) -> Result<Vec<u8>> {
     let mut bytes = if hex_mode {
-        let cleaned = data
-            .split_whitespace()
-            .collect::<String>()
-            .replace("0x", "")
-            .replace("0X", "");
-        hex::decode(cleaned).context("invalid hexadecimal payload")?
+        decode_hex_bytes(data)?
     } else {
         unescape_text(data).into_bytes()
     };
     bytes.extend_from_slice(unescape_text(newline).as_bytes());
     Ok(bytes)
+}
+
+/// Encodes `data` verbatim (without backslash unescaping in text mode) or as hex bytes,
+/// appending `newline` (unescaped for convenience when passing `\\r` / `\\n`).
+pub fn decode_verbatim_or_hex(data: &str, hex_mode: bool, newline: &str) -> Result<Vec<u8>> {
+    let mut bytes = if hex_mode {
+        decode_hex_bytes(data)?
+    } else {
+        data.as_bytes().to_vec()
+    };
+    bytes.extend_from_slice(unescape_text(newline).as_bytes());
+    Ok(bytes)
+}
+
+fn decode_hex_bytes(data: &str) -> Result<Vec<u8>> {
+    let cleaned = data
+        .split_whitespace()
+        .collect::<String>()
+        .replace("0x", "")
+        .replace("0X", "");
+    hex::decode(cleaned).context("invalid hexadecimal payload")
 }
 
 pub fn unescape_text(data: &str) -> String {

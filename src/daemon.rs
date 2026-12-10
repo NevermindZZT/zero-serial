@@ -391,6 +391,7 @@ fn list_ports_sync() -> Result<Vec<PortInfo>> {
     let ports = serialport::available_ports()?;
     Ok(ports
         .into_iter()
+        .filter(|info| crate::win32::is_dos_device_present(&info.port_name))
         .map(|info| {
             let mut result = PortInfo {
                 port: info.port_name,

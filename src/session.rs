@@ -48,7 +48,7 @@ impl Session {
             .flow_control(to_flow_control(&profile.flowcontrol));
         let stream = builder
             .open_native_async()
-            .with_context(|| format!("open serial port {}", profile.port))?;
+            .map_err(|err| classify_serial_open_error(&profile.port, err))?;
         let (reader, writer) = tokio::io::split(stream);
         let (tx, tx_receiver) = mpsc::channel(tx_queue.max(1));
         let (stop, stop_receiver) = watch::channel(false);
@@ -284,6 +284,59 @@ fn spawn_writer(
             let _ = request.ack.send(Ok(length));
         }
     });
+}
+
+fn classify_serial_open_error(port: &str, err: tokio_serial::Error) -> anyhow::Error {
+    if let Some(diag) = crate::win32::diagnose_port_open_failure(port) {
+        return match diag {
+            crate::win32::PortOpenDiagnosis::BusyOrAccessDenied(code) => anyhow::anyhow!(
+                "open serial port {port} failed: serial port is busy / access denied (held by another process, os error {code}) ({err})"
+            ),
+            crate::win32::PortOpenDiagnosis::NotFound(code) => anyhow::anyhow!(
+                "open serial port {port} failed: serial port not found or disconnected (stale or non-existent device, os error {code}) ({err})"
+            ),
+            crate::win32::PortOpenDiagnosis::Other(code) => anyhow::anyhow!(
+                "open serial port {port} failed (os error {code}): {err}"
+            ),
+        };
+    }
+
+    let desc_lower = err.description.to_ascii_lowercase();
+    let is_busy = desc_lower.contains("denied")
+        || desc_lower.contains("in use")
+        || err.description.contains("拒绝访问")
+        || err.description.contains("正在使用")
+        || matches!(
+            err.kind(),
+            tokio_serial::ErrorKind::Io(std::io::ErrorKind::PermissionDenied)
+        );
+    if is_busy {
+        return anyhow::anyhow!(
+            "open serial port {port} failed: serial port is busy / access denied (held by another process) ({err})"
+        );
+    }
+
+    let is_not_found = desc_lower.contains("cannot find")
+        || desc_lower.contains("not found")
+        || err.description.contains("找不到")
+        || matches!(
+            err.kind(),
+            tokio_serial::ErrorKind::NoDevice
+                | tokio_serial::ErrorKind::Io(std::io::ErrorKind::NotFound)
+        );
+    if is_not_found {
+        return anyhow::anyhow!(
+            "open serial port {port} failed: serial port not found or disconnected (stale or non-existent device) ({err})"
+        );
+    }
+
+    match err.kind() {
+        tokio_serial::ErrorKind::InvalidInput
+        | tokio_serial::ErrorKind::Io(std::io::ErrorKind::InvalidInput) => anyhow::anyhow!(
+            "open serial port {port} failed: invalid serial port name or line configuration ({err})"
+        ),
+        _ => anyhow::anyhow!("open serial port {port} failed: {err}"),
+    }
 }
 
 fn validate_profile(profile: &SerialProfile) -> Result<()> {

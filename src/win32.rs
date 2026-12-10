@@ -8,9 +8,16 @@ pub struct OsProcessInfo {
     pub exe_name: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortOpenDiagnosis {
+    NotFound(u32),
+    BusyOrAccessDenied(u32),
+    Other(u32),
+}
+
 #[cfg(target_os = "windows")]
 mod imp {
-    use super::OsProcessInfo;
+    use super::{OsProcessInfo, PortOpenDiagnosis};
     use anyhow::{bail, Result};
     use std::ffi::c_void;
     use std::os::windows::io::AsRawHandle;
@@ -196,6 +203,21 @@ mod imp {
             cb_job_object_info_length: Dword,
         ) -> Bool;
         fn AssignProcessToJobObject(h_job: Hwnd, h_process: Hwnd) -> Bool;
+        fn QueryDosDeviceW(
+            lp_device_name: *const u16,
+            lp_target_path: *mut u16,
+            ucch_max: Dword,
+        ) -> Dword;
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: Dword,
+            dw_share_mode: Dword,
+            lp_security_attributes: *const c_void,
+            dw_creation_disposition: Dword,
+            dw_flags_and_attributes: Dword,
+            h_template_file: Hwnd,
+        ) -> Hwnd;
+        fn GetLastError() -> Dword;
     }
 
     #[link(name = "imm32")]
@@ -739,6 +761,52 @@ mod imp {
         Ok(())
     }
 
+    pub fn is_dos_device_present(port_name: &str) -> bool {
+        let stripped = port_name.trim().trim_start_matches(r"\\.\");
+        if stripped.is_empty() {
+            return false;
+        }
+        let wide: Vec<u16> = stripped.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut target = [0u16; 256];
+        unsafe { QueryDosDeviceW(wide.as_ptr(), target.as_mut_ptr(), target.len() as Dword) != 0 }
+    }
+
+    pub fn diagnose_port_open_failure(port_name: &str) -> Option<PortOpenDiagnosis> {
+        let stripped = port_name.trim().trim_start_matches(r"\\.\");
+        if stripped.is_empty() {
+            return Some(PortOpenDiagnosis::NotFound(2));
+        }
+        if !is_dos_device_present(stripped) {
+            return Some(PortOpenDiagnosis::NotFound(2));
+        }
+        let unc = format!(r"\\.\{stripped}");
+        let wide: Vec<u16> = unc.encode_utf16().chain(std::iter::once(0)).collect();
+        const GENERIC_READ: Dword = 0x8000_0000;
+        const GENERIC_WRITE: Dword = 0x4000_0000;
+        const OPEN_EXISTING: Dword = 3;
+        unsafe {
+            let h = CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                0,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            );
+            if !h.is_null() && h != (INVALID_HANDLE as Hwnd) {
+                let _ = CloseHandle(h);
+                return None;
+            }
+            let code = GetLastError();
+            match code {
+                5 | 32 => Some(PortOpenDiagnosis::BusyOrAccessDenied(code)),
+                2 | 3 | 433 | 1167 => Some(PortOpenDiagnosis::NotFound(code)),
+                other => Some(PortOpenDiagnosis::Other(other)),
+            }
+        }
+    }
+
     pub struct ChildJobGuard {
         handle: isize,
     }
@@ -827,7 +895,7 @@ mod imp {
 
 #[cfg(not(target_os = "windows"))]
 mod imp {
-    use super::OsProcessInfo;
+    use super::{OsProcessInfo, PortOpenDiagnosis};
     use anyhow::Result;
     use std::process::Child;
 
@@ -852,6 +920,12 @@ mod imp {
     }
     pub fn terminate_zero_serial_pid(_pid: u32) -> Result<()> {
         Ok(())
+    }
+    pub fn is_dos_device_present(_port_name: &str) -> bool {
+        true
+    }
+    pub fn diagnose_port_open_failure(_port_name: &str) -> Option<PortOpenDiagnosis> {
+        None
     }
     pub struct ChildJobGuard;
     impl ChildJobGuard {
@@ -896,8 +970,9 @@ mod imp {
 pub use imp::{
     allow_set_foreground, allow_set_foreground_pid, apply_dwm_window_theme, capture_terminal_hwnd,
     center_hwnd_on_target_monitor, current_parent_pid, current_thread_popup_hwnd,
-    discover_zero_serial_processes, force_foreground_hwnd, has_live_console,
-    initial_logical_position, install_console_ctrl_handler, is_console_close_requested,
-    is_pid_alive, is_zero_serial_pid, primary_screen_size, restore_focus_hwnd,
-    terminate_zero_serial_pid, ChildJobGuard, ImeDisableGuard,
+    diagnose_port_open_failure, discover_zero_serial_processes, force_foreground_hwnd,
+    has_live_console, initial_logical_position, install_console_ctrl_handler,
+    is_console_close_requested, is_dos_device_present, is_pid_alive, is_zero_serial_pid,
+    primary_screen_size, restore_focus_hwnd, terminate_zero_serial_pid, ChildJobGuard,
+    ImeDisableGuard,
 };
