@@ -1,0 +1,51 @@
+# zero-serial v2 configuration (UI-managed)
+# Press Ctrl+K inside the terminal bridge to edit Profiles, Quick Commands, MCP, and Logs in the UI.
+
+version = 2
+
+[service]
+ipc_bind = "127.0.0.1:18900"
+mcp_bind = "127.0.0.1:18899"
+mcp_enabled = true
+rx_capacity = 8388608
+tx_queue = 256
+max_read_bytes = 65536
+logging_enabled = true
+log_dir = "logs"
+
+[serial]
+auto_connect = false
+baudrate = 115200
+bytesize = 8
+parity = "none"
+stopbits = 1.0
+flowcontrol = "none"
+encoding = "utf-8"
+newline = "\r\n"
+
+[ui]
+language = "zh_cn"
+theme = "win_ui_dark"
+local_echo = false
+auto_hide_on_connect = true
+auto_hide_on_quick_cmd = true
+
+[[profiles]]
+name = "linux-uart"
+port = "COM5"
+baudrate = 921600
+bytesize = 8
+parity = "none"
+stopbits = 1.0
+flowcontrol = "none"
+encoding = "utf-8"
+newline = "\r\n"
+note = "Embedded Linux console"
+
+[[quick_commands]]
+name = "dmesg-tail"
+data = "dmesg | tail -n 30"
+hex_mode = false
+newline = "\n"
+group = "Linux"
+note = "Show recent kernel messages"

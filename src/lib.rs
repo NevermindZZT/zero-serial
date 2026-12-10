@@ -1,0 +1,13 @@
+pub mod config;
+pub mod daemon;
+pub mod ipc;
+pub mod logging;
+pub mod mcp;
+pub mod model;
+pub mod rx_store;
+pub mod session;
+pub mod terminal;
+pub mod ui;
+pub mod win32;
+pub mod wire;
+pub mod wt;

@@ -1,0 +1,317 @@
+use crate::logging::{self, Direction, LogHandle};
+use crate::model::{FlowControlConfig, ParityConfig, ReadResult, SerialProfile, SessionStatus};
+use crate::rx_store::RxStore;
+use anyhow::{bail, Context, Result};
+use bytes::Bytes;
+use chrono::Utc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio_serial::{DataBits, FlowControl, Parity, SerialPortBuilderExt, StopBits};
+
+struct TxRequest {
+    data: Bytes,
+    ack: oneshot::Sender<std::result::Result<usize, String>>,
+}
+
+pub struct Session {
+    id: String,
+    profile: SerialProfile,
+    rx: Mutex<RxStore>,
+    events: broadcast::Sender<Bytes>,
+    tx: mpsc::Sender<TxRequest>,
+    stop: watch::Sender<bool>,
+    state: RwLock<String>,
+    rx_total: AtomicU64,
+    tx_total: AtomicU64,
+    log: Option<LogHandle>,
+    started_at: String,
+}
+
+impl Session {
+    pub async fn open(
+        id: String,
+        profile: SerialProfile,
+        rx_capacity: usize,
+        tx_queue: usize,
+        log_dir: Option<&std::path::Path>,
+    ) -> Result<Arc<Self>> {
+        validate_profile(&profile)?;
+        let mut builder = tokio_serial::new(profile.port.clone(), profile.baudrate);
+        builder = builder
+            .data_bits(to_data_bits(profile.bytesize)?)
+            .parity(to_parity(&profile.parity))
+            .stop_bits(to_stop_bits(profile.stopbits)?)
+            .flow_control(to_flow_control(&profile.flowcontrol));
+        let stream = builder
+            .open_native_async()
+            .with_context(|| format!("open serial port {}", profile.port))?;
+        let (reader, writer) = tokio::io::split(stream);
+        let (tx, tx_receiver) = mpsc::channel(tx_queue.max(1));
+        let (stop, stop_receiver) = watch::channel(false);
+        let (events, _) = broadcast::channel(256);
+        let log = logging::spawn(log_dir, &id)?;
+        let session = Arc::new(Self {
+            id,
+            profile,
+            rx: Mutex::new(RxStore::new(rx_capacity.max(1))),
+            events,
+            tx,
+            stop,
+            state: RwLock::new("connected".to_string()),
+            rx_total: AtomicU64::new(0),
+            tx_total: AtomicU64::new(0),
+            log,
+            started_at: Utc::now().to_rfc3339(),
+        });
+
+        spawn_reader(session.clone(), reader, stop_receiver.clone());
+        spawn_writer(session.clone(), writer, tx_receiver, stop_receiver);
+        Ok(session)
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn profile(&self) -> &SerialProfile {
+        &self.profile
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<Bytes> {
+        self.events.subscribe()
+    }
+
+    pub fn current_cursor(&self) -> u64 {
+        self.rx
+            .lock()
+            .expect("RX store mutex poisoned")
+            .stats()
+            .total
+    }
+
+    pub fn read(&self, cursor: u64, max_bytes: usize) -> ReadResult {
+        let slice = self
+            .rx
+            .lock()
+            .expect("RX store mutex poisoned")
+            .read(cursor, max_bytes);
+        ReadResult {
+            cursor: slice.cursor,
+            available_cursor: slice.available_cursor,
+            available_from: slice.available_from,
+            bytes: slice.data.len(),
+            text: String::from_utf8_lossy(&slice.data).into_owned(),
+            hex: hex::encode(&slice.data),
+            gap: slice.gap,
+            truncated: slice.truncated,
+        }
+    }
+
+    pub async fn send(&self, data: Bytes) -> Result<usize> {
+        if self.state() != "connected" {
+            bail!("session {} is not connected", self.id);
+        }
+        let (ack_sender, ack_receiver) = oneshot::channel();
+        self.tx
+            .send(TxRequest {
+                data,
+                ack: ack_sender,
+            })
+            .await
+            .context("serial TX queue is closed")?;
+        match ack_receiver.await {
+            Ok(Ok(sent)) => Ok(sent),
+            Ok(Err(error)) => bail!("serial TX failed: {error}"),
+            Err(_) => bail!("serial TX task stopped before acknowledgement"),
+        }
+    }
+
+    pub fn stop(&self) {
+        let _ = self.stop.send(true);
+        self.set_state("disconnected");
+    }
+
+    pub fn state(&self) -> String {
+        self.state
+            .read()
+            .expect("session state lock poisoned")
+            .clone()
+    }
+
+    pub fn status(&self) -> SessionStatus {
+        let stats = self.rx.lock().expect("RX store mutex poisoned").stats();
+        SessionStatus {
+            session: self.id.clone(),
+            state: self.state(),
+            port: Some(self.profile.port.clone()),
+            baudrate: Some(self.profile.baudrate),
+            rx_total: self.rx_total.load(Ordering::Relaxed),
+            tx_total: self.tx_total.load(Ordering::Relaxed),
+            rx_available_from: stats.available_from,
+            rx_dropped: stats.available_from,
+            log_dropped: self.log.as_ref().map(LogHandle::dropped).unwrap_or(0),
+            started_at: self.started_at.clone(),
+        }
+    }
+
+    pub fn log_path(&self) -> Option<String> {
+        self.log
+            .as_ref()
+            .map(|log| log.path().display().to_string())
+    }
+
+    pub async fn flush_log(&self) -> Result<()> {
+        if let Some(log) = &self.log {
+            log.flush().await?;
+        }
+        Ok(())
+    }
+
+    fn publish_rx(&self, data: Bytes) {
+        {
+            let mut rx = self.rx.lock().expect("RX store mutex poisoned");
+            rx.append(data.clone());
+        }
+        self.rx_total
+            .fetch_add(data.len() as u64, Ordering::Relaxed);
+        let _ = self.events.send(data.clone());
+        if let Some(log) = &self.log {
+            log.record(Direction::Rx, data);
+        }
+    }
+
+    fn set_state(&self, state: &str) {
+        if let Ok(mut current) = self.state.write() {
+            *current = state.to_string();
+        }
+    }
+}
+
+fn spawn_reader(
+    session: Arc<Session>,
+    mut reader: tokio::io::ReadHalf<tokio_serial::SerialStream>,
+    mut stop_receiver: watch::Receiver<bool>,
+) {
+    tokio::spawn(async move {
+        let mut buffer = vec![0u8; 32 * 1024];
+        loop {
+            let read = tokio::select! {
+                changed = stop_receiver.changed() => {
+                    if changed.is_err() || *stop_receiver.borrow() { break; }
+                    continue;
+                }
+                result = reader.read(&mut buffer) => result,
+            };
+            match read {
+                Ok(0) => {
+                    session.set_state("disconnected");
+                    break;
+                }
+                Ok(length) => {
+                    session.publish_rx(Bytes::copy_from_slice(&buffer[..length]));
+                }
+                Err(error) => {
+                    tracing::error!(session = %session.id, %error, "serial RX failed");
+                    session.set_state("error");
+                    break;
+                }
+            }
+        }
+        let _ = session.stop.send(true);
+    });
+}
+
+fn spawn_writer(
+    session: Arc<Session>,
+    mut writer: tokio::io::WriteHalf<tokio_serial::SerialStream>,
+    mut receiver: mpsc::Receiver<TxRequest>,
+    mut stop_receiver: watch::Receiver<bool>,
+) {
+    tokio::spawn(async move {
+        loop {
+            let message = tokio::select! {
+                changed = stop_receiver.changed() => {
+                    if changed.is_err() || *stop_receiver.borrow() { break; }
+                    continue;
+                }
+                message = receiver.recv() => message,
+            };
+            let Some(request) = message else { break };
+            let length = request.data.len();
+            if let Err(error) = writer.write_all(&request.data).await {
+                let message = error.to_string();
+                let _ = request.ack.send(Err(message.clone()));
+                tracing::error!(session = %session.id, error = %message, "serial TX failed");
+                session.set_state("error");
+                let _ = session.stop.send(true);
+                break;
+            }
+            session.tx_total.fetch_add(length as u64, Ordering::Relaxed);
+            if let Some(log) = &session.log {
+                log.record(Direction::Tx, request.data);
+            }
+            let _ = request.ack.send(Ok(length));
+        }
+    });
+}
+
+fn validate_profile(profile: &SerialProfile) -> Result<()> {
+    if profile.port.trim().is_empty() {
+        bail!("serial port is empty");
+    }
+    if profile.baudrate == 0 {
+        bail!("baudrate must be positive");
+    }
+    let encoding = profile.encoding.to_ascii_lowercase();
+    if encoding != "utf-8" && encoding != "utf8" {
+        bail!("only UTF-8 text metadata is supported; use hex/raw bytes for other encodings");
+    }
+    if !matches!(profile.bytesize, 5..=8) {
+        bail!("bytesize must be between 5 and 8");
+    }
+    let stopbits = profile.stopbits;
+    let valid_stopbits =
+        (stopbits - 1.0).abs() < f32::EPSILON || (stopbits - 2.0).abs() < f32::EPSILON;
+    if !valid_stopbits {
+        bail!("stopbits must be 1 or 2");
+    }
+    Ok(())
+}
+
+fn to_data_bits(value: u8) -> Result<DataBits> {
+    Ok(match value {
+        5 => DataBits::Five,
+        6 => DataBits::Six,
+        7 => DataBits::Seven,
+        8 => DataBits::Eight,
+        _ => bail!("unsupported data bits: {value}"),
+    })
+}
+
+fn to_parity(value: &ParityConfig) -> Parity {
+    match value {
+        ParityConfig::None => Parity::None,
+        ParityConfig::Even => Parity::Even,
+        ParityConfig::Odd => Parity::Odd,
+    }
+}
+
+fn to_stop_bits(value: f32) -> Result<StopBits> {
+    if (value - 1.0).abs() < f32::EPSILON {
+        Ok(StopBits::One)
+    } else if (value - 2.0).abs() < f32::EPSILON {
+        Ok(StopBits::Two)
+    } else {
+        bail!("unsupported stop bits: {value}; tokio-serial supports only 1 or 2");
+    }
+}
+
+fn to_flow_control(value: &FlowControlConfig) -> FlowControl {
+    match value {
+        FlowControlConfig::None => FlowControl::None,
+        FlowControlConfig::Software => FlowControl::Software,
+        FlowControlConfig::Hardware => FlowControl::Hardware,
+    }
+}

@@ -1,0 +1,30 @@
+[package]
+name = "zero-serial"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Cross-platform high-throughput serial service with terminal attach and MCP HTTP"
+
+[dependencies]
+anyhow = "1.0"
+axum = "0.8"
+base64 = "0.22"
+bytes = "1.10"
+chrono = { version = "0.4", features = ["clock"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+crossterm = "0.28"
+directories = "6.0"
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
+hex = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serialport = "4.7"
+tokio = { version = "1.43", features = ["full"] }
+tokio-serial = "5.5"
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = { version = "1.11", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3.15"
