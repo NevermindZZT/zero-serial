@@ -1,7 +1,7 @@
 use crate::config::Config;
 use crate::ipc::{decode_text_or_hex, escape_newline, unescape_text};
 use crate::model::{
-    FlowControlConfig, ParityConfig, PortInfo, QuickCommand, RuntimeInfo, SerialProfile,
+    FlowControlConfig, LogFormat, ParityConfig, PortInfo, QuickCommand, RuntimeInfo, SerialProfile,
     SessionStatus, UiLanguage, UiTheme,
 };
 use crate::ui::i18n;
@@ -917,31 +917,10 @@ pub fn render_settings_panel(
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button(t.save_btn).clicked() || save_hotkey {
-                        let lang = state.config.ui.language;
-                        match validate_and_apply_settings(&mut state.settings, lang) {
-                            Ok(()) => match bridge.save_config(&state.settings.draft) {
-                                Ok(saved) => {
-                                    state.config = saved.clone();
-                                    state.settings.draft = saved;
-                                    theme::apply_theme(ctx, state.config.ui.theme);
-                                    ctx.send_viewport_cmd(egui::ViewportCommand::Title(
-                                        PopupPanel::Settings
-                                            .title(state.config.ui.language)
-                                            .to_string(),
-                                    ));
-                                    state.settings.feedback =
-                                        i18n::tr(state.config.ui.language).saved_ok.to_string();
-                                    state.settings.feedback_is_error = false;
-                                }
-                                Err(err) => {
-                                    state.settings.feedback = err.to_string();
-                                    state.settings.feedback_is_error = true;
-                                }
-                            },
-                            Err(err) => {
-                                state.settings.feedback = err;
-                                state.settings.feedback_is_error = true;
-                            }
+                        if save_settings_draft(ctx, state, bridge).is_ok() {
+                            state.settings.feedback =
+                                i18n::tr(state.config.ui.language).saved_ok.to_string();
+                            state.settings.feedback_is_error = false;
                         }
                     }
                     if ui.button(t.close_esc).clicked() {
@@ -957,7 +936,7 @@ pub fn render_settings_panel(
         )
         .show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| match state.settings.tab {
-                SettingsTab::Profiles => render_settings_profiles(ui, state),
+                SettingsTab::Profiles => render_settings_profiles(ctx, ui, state, bridge),
                 SettingsTab::QuickCmds => render_settings_quick_cmds(ui, state),
                 SettingsTab::McpService => render_settings_mcp(ctx, ui, state, bridge),
                 SettingsTab::LogsAndTerminal => render_settings_logs_wt(ctx, ui, state, bridge),
@@ -967,214 +946,232 @@ pub fn render_settings_panel(
     action
 }
 
-fn render_settings_profiles(ui: &mut egui::Ui, state: &mut PopupPanelsState) {
+fn render_settings_profiles(
+    ctx: &egui::Context,
+    ui: &mut egui::Ui,
+    state: &mut PopupPanelsState,
+    bridge: &IpcBridge,
+) {
     let t = i18n::tr(state.config.ui.language);
-    let s = &mut state.settings;
-    ui.columns(2, |cols| {
-        cols[0].horizontal(|ui| {
-            if ui.button(t.new_btn).clicked() {
-                let name = format!("profile_{}", s.draft.profiles.len() + 1);
-                let default_port = state
-                    .ports
-                    .first()
-                    .map(|p| p.port.clone())
-                    .unwrap_or_else(|| "COM1".to_string());
-                s.draft
-                    .profiles
-                    .push(s.draft.serial.to_profile(&name, default_port));
-                s.selected_profile_idx = s.draft.profiles.len() - 1;
-                s.sync_profile_fields();
-            }
-            if ui
-                .add_enabled(
-                    !s.draft.profiles.is_empty(),
-                    egui::Button::new(t.delete_btn),
-                )
-                .clicked()
-            {
-                let removed = s.draft.profiles.remove(s.selected_profile_idx);
-                if s.draft.serial.default_profile.as_deref() == Some(&removed.name) {
-                    s.draft.serial.default_profile = None;
+    let mut trigger_wt_sync = false;
+    {
+        let s = &mut state.settings;
+        ui.columns(2, |cols| {
+            cols[0].horizontal(|ui| {
+                if ui.button(t.new_btn).clicked() {
+                    let name = format!("profile_{}", s.draft.profiles.len() + 1);
+                    let default_port = state
+                        .ports
+                        .first()
+                        .map(|p| p.port.clone())
+                        .unwrap_or_else(|| "COM1".to_string());
+                    s.draft
+                        .profiles
+                        .push(s.draft.serial.to_profile(&name, default_port));
+                    s.selected_profile_idx = s.draft.profiles.len() - 1;
+                    s.sync_profile_fields();
                 }
-                if !s.draft.profiles.is_empty() {
-                    s.selected_profile_idx = s.selected_profile_idx.min(s.draft.profiles.len() - 1);
+                if ui
+                    .add_enabled(
+                        !s.draft.profiles.is_empty(),
+                        egui::Button::new(t.delete_btn),
+                    )
+                    .clicked()
+                {
+                    let removed = s.draft.profiles.remove(s.selected_profile_idx);
+                    if s.draft.serial.default_profile.as_deref() == Some(&removed.name) {
+                        s.draft.serial.default_profile = None;
+                    }
+                    if !s.draft.profiles.is_empty() {
+                        s.selected_profile_idx =
+                            s.selected_profile_idx.min(s.draft.profiles.len() - 1);
+                    } else {
+                        s.selected_profile_idx = 0;
+                    }
+                    s.sync_profile_fields();
+                }
+                if ui
+                    .add_enabled(
+                        !s.draft.profiles.is_empty(),
+                        egui::Button::new(t.set_default_btn),
+                    )
+                    .clicked()
+                {
+                    if let Some(p) = s.draft.profiles.get(s.selected_profile_idx) {
+                        s.draft.serial.default_profile = Some(p.name.clone());
+                    }
+                }
+            });
+            cols[0].add_space(6.0);
+
+            let mut newly_selected: Option<usize> = None;
+            for (idx, p) in s.draft.profiles.iter().enumerate() {
+                let star = if s.draft.serial.default_profile.as_deref() == Some(&p.name) {
+                    "★ "
                 } else {
-                    s.selected_profile_idx = 0;
+                    ""
+                };
+                let label = format!("{star}{} ({} @ {})", p.name, p.port, p.baudrate);
+                if cols[0]
+                    .selectable_label(idx == s.selected_profile_idx, label)
+                    .clicked()
+                {
+                    newly_selected = Some(idx);
                 }
+            }
+            if let Some(idx) = newly_selected {
+                s.selected_profile_idx = idx;
                 s.sync_profile_fields();
             }
-            if ui
-                .add_enabled(
-                    !s.draft.profiles.is_empty(),
-                    egui::Button::new(t.set_default_btn),
-                )
-                .clicked()
-            {
-                if let Some(p) = s.draft.profiles.get(s.selected_profile_idx) {
-                    s.draft.serial.default_profile = Some(p.name.clone());
-                }
+
+            cols[0].add_space(12.0);
+            cols[0].checkbox(&mut s.draft.serial.auto_connect, t.auto_connect_chk);
+            cols[0].add_space(6.0);
+            if cols[0].button(t.wt_install_btn).clicked() {
+                trigger_wt_sync = true;
+            }
+
+            let right_w = cols[1].available_width();
+            let field_w = (right_w - 110.0).max(160.0);
+            if let Some(p) = s.draft.profiles.get_mut(s.selected_profile_idx) {
+                egui::Grid::new("prof_form_grid")
+                    .num_columns(2)
+                    .spacing([8.0, 8.0])
+                    .show(&mut cols[1], |ui| {
+                        ui.label(t.name_label);
+                        ui.add(egui::TextEdit::singleline(&mut p.name).desired_width(field_w));
+                        ui.end_row();
+
+                        ui.label(t.port);
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut p.port)
+                                    .desired_width((field_w - 86.0).max(90.0)),
+                            );
+                            egui::ComboBox::from_id_salt("prof_port_pick")
+                                .width(78.0)
+                                .selected_text(t.pick_port_btn)
+                                .show_ui(ui, |ui| {
+                                    for info in &state.ports {
+                                        if ui
+                                            .selectable_label(p.port == info.port, &info.port)
+                                            .clicked()
+                                        {
+                                            p.port = info.port.clone();
+                                        }
+                                    }
+                                });
+                        });
+                        ui.end_row();
+
+                        ui.label(t.baudrate);
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut s.prof_baud_text)
+                                    .desired_width((field_w - 86.0).max(90.0)),
+                            );
+                            if let Ok(b) = s.prof_baud_text.trim().parse::<u32>() {
+                                if b > 0 {
+                                    p.baudrate = b;
+                                }
+                            }
+                            egui::ComboBox::from_id_salt("prof_baud_pick")
+                                .width(78.0)
+                                .selected_text(t.presets)
+                                .show_ui(ui, |ui| {
+                                    for &b in BAUDRATE_PRESETS {
+                                        if ui
+                                            .selectable_label(p.baudrate == b, b.to_string())
+                                            .clicked()
+                                        {
+                                            p.baudrate = b;
+                                            s.prof_baud_text = b.to_string();
+                                        }
+                                    }
+                                });
+                        });
+                        ui.end_row();
+
+                        ui.label(t.data_bits);
+                        egui::ComboBox::from_id_salt("prof_bits")
+                            .width(field_w)
+                            .selected_text(p.bytesize.to_string())
+                            .show_ui(ui, |ui| {
+                                for b in [5u8, 6, 7, 8] {
+                                    ui.selectable_value(&mut p.bytesize, b, b.to_string());
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label(t.parity);
+                        egui::ComboBox::from_id_salt("prof_parity")
+                            .width(field_w)
+                            .selected_text(p.parity.as_str())
+                            .show_ui(ui, |ui| {
+                                for opt in
+                                    [ParityConfig::None, ParityConfig::Even, ParityConfig::Odd]
+                                {
+                                    ui.selectable_value(&mut p.parity, opt, opt.as_str());
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label(t.stop_bits);
+                        egui::ComboBox::from_id_salt("prof_stop")
+                            .width(field_w)
+                            .selected_text(format!("{:.1}", p.stopbits))
+                            .show_ui(ui, |ui| {
+                                for opt in [1.0f32, 2.0] {
+                                    ui.selectable_value(&mut p.stopbits, opt, format!("{opt:.1}"));
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label(t.flow_control);
+                        egui::ComboBox::from_id_salt("prof_flow")
+                            .width(field_w)
+                            .selected_text(p.flowcontrol.as_str())
+                            .show_ui(ui, |ui| {
+                                for opt in [
+                                    FlowControlConfig::None,
+                                    FlowControlConfig::Software,
+                                    FlowControlConfig::Hardware,
+                                ] {
+                                    ui.selectable_value(&mut p.flowcontrol, opt, opt.as_str());
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label(t.newline);
+                        egui::ComboBox::from_id_salt("prof_nl")
+                            .width(field_w)
+                            .selected_text(newline_label(&s.prof_newline_escaped, t.none))
+                            .show_ui(ui, |ui| {
+                                for &(val, label) in NEWLINE_ITEMS {
+                                    let shown = if val.is_empty() { t.none } else { label };
+                                    if ui
+                                        .selectable_label(s.prof_newline_escaped == val, shown)
+                                        .clicked()
+                                    {
+                                        s.prof_newline_escaped = val.to_string();
+                                        p.newline = unescape_text(val);
+                                    }
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label(t.note_label);
+                        ui.add(egui::TextEdit::singleline(&mut p.note).desired_width(field_w));
+                        ui.end_row();
+                    });
+            } else {
+                cols[1].label(RichText::new(t.empty_profiles_hint).color(Color32::GRAY));
             }
         });
-        cols[0].add_space(6.0);
-
-        let mut newly_selected: Option<usize> = None;
-        for (idx, p) in s.draft.profiles.iter().enumerate() {
-            let star = if s.draft.serial.default_profile.as_deref() == Some(&p.name) {
-                "★ "
-            } else {
-                ""
-            };
-            let label = format!("{star}{} ({} @ {})", p.name, p.port, p.baudrate);
-            if cols[0]
-                .selectable_label(idx == s.selected_profile_idx, label)
-                .clicked()
-            {
-                newly_selected = Some(idx);
-            }
-        }
-        if let Some(idx) = newly_selected {
-            s.selected_profile_idx = idx;
-            s.sync_profile_fields();
-        }
-
-        cols[0].add_space(12.0);
-        cols[0].checkbox(&mut s.draft.serial.auto_connect, t.auto_connect_chk);
-
-        let right_w = cols[1].available_width();
-        let field_w = (right_w - 110.0).max(160.0);
-        if let Some(p) = s.draft.profiles.get_mut(s.selected_profile_idx) {
-            egui::Grid::new("prof_form_grid")
-                .num_columns(2)
-                .spacing([8.0, 8.0])
-                .show(&mut cols[1], |ui| {
-                    ui.label(t.name_label);
-                    ui.add(egui::TextEdit::singleline(&mut p.name).desired_width(field_w));
-                    ui.end_row();
-
-                    ui.label(t.port);
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut p.port)
-                                .desired_width((field_w - 86.0).max(90.0)),
-                        );
-                        egui::ComboBox::from_id_salt("prof_port_pick")
-                            .width(78.0)
-                            .selected_text(t.pick_port_btn)
-                            .show_ui(ui, |ui| {
-                                for info in &state.ports {
-                                    if ui
-                                        .selectable_label(p.port == info.port, &info.port)
-                                        .clicked()
-                                    {
-                                        p.port = info.port.clone();
-                                    }
-                                }
-                            });
-                    });
-                    ui.end_row();
-
-                    ui.label(t.baudrate);
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut s.prof_baud_text)
-                                .desired_width((field_w - 86.0).max(90.0)),
-                        );
-                        if let Ok(b) = s.prof_baud_text.trim().parse::<u32>() {
-                            if b > 0 {
-                                p.baudrate = b;
-                            }
-                        }
-                        egui::ComboBox::from_id_salt("prof_baud_pick")
-                            .width(78.0)
-                            .selected_text(t.presets)
-                            .show_ui(ui, |ui| {
-                                for &b in BAUDRATE_PRESETS {
-                                    if ui
-                                        .selectable_label(p.baudrate == b, b.to_string())
-                                        .clicked()
-                                    {
-                                        p.baudrate = b;
-                                        s.prof_baud_text = b.to_string();
-                                    }
-                                }
-                            });
-                    });
-                    ui.end_row();
-
-                    ui.label(t.data_bits);
-                    egui::ComboBox::from_id_salt("prof_bits")
-                        .width(field_w)
-                        .selected_text(p.bytesize.to_string())
-                        .show_ui(ui, |ui| {
-                            for b in [5u8, 6, 7, 8] {
-                                ui.selectable_value(&mut p.bytesize, b, b.to_string());
-                            }
-                        });
-                    ui.end_row();
-
-                    ui.label(t.parity);
-                    egui::ComboBox::from_id_salt("prof_parity")
-                        .width(field_w)
-                        .selected_text(p.parity.as_str())
-                        .show_ui(ui, |ui| {
-                            for opt in [ParityConfig::None, ParityConfig::Even, ParityConfig::Odd] {
-                                ui.selectable_value(&mut p.parity, opt, opt.as_str());
-                            }
-                        });
-                    ui.end_row();
-
-                    ui.label(t.stop_bits);
-                    egui::ComboBox::from_id_salt("prof_stop")
-                        .width(field_w)
-                        .selected_text(format!("{:.1}", p.stopbits))
-                        .show_ui(ui, |ui| {
-                            for opt in [1.0f32, 2.0] {
-                                ui.selectable_value(&mut p.stopbits, opt, format!("{opt:.1}"));
-                            }
-                        });
-                    ui.end_row();
-
-                    ui.label(t.flow_control);
-                    egui::ComboBox::from_id_salt("prof_flow")
-                        .width(field_w)
-                        .selected_text(p.flowcontrol.as_str())
-                        .show_ui(ui, |ui| {
-                            for opt in [
-                                FlowControlConfig::None,
-                                FlowControlConfig::Software,
-                                FlowControlConfig::Hardware,
-                            ] {
-                                ui.selectable_value(&mut p.flowcontrol, opt, opt.as_str());
-                            }
-                        });
-                    ui.end_row();
-
-                    ui.label(t.newline);
-                    egui::ComboBox::from_id_salt("prof_nl")
-                        .width(field_w)
-                        .selected_text(newline_label(&s.prof_newline_escaped, t.none))
-                        .show_ui(ui, |ui| {
-                            for &(val, label) in NEWLINE_ITEMS {
-                                let shown = if val.is_empty() { t.none } else { label };
-                                if ui
-                                    .selectable_label(s.prof_newline_escaped == val, shown)
-                                    .clicked()
-                                {
-                                    s.prof_newline_escaped = val.to_string();
-                                    p.newline = unescape_text(val);
-                                }
-                            }
-                        });
-                    ui.end_row();
-
-                    ui.label(t.note_label);
-                    ui.add(egui::TextEdit::singleline(&mut p.note).desired_width(field_w));
-                    ui.end_row();
-                });
-        } else {
-            cols[1].label(RichText::new(t.empty_profiles_hint).color(Color32::GRAY));
-        }
-    });
+    }
+    if trigger_wt_sync {
+        sync_presets_to_wt(ctx, state, bridge);
+    }
 }
 
 fn render_settings_quick_cmds(ui: &mut egui::Ui, state: &mut PopupPanelsState) {
@@ -1478,14 +1475,38 @@ fn render_settings_logs_wt(
         &mut state.settings.draft.service.logging_enabled,
         t.enable_logging_chk,
     );
-    ui.horizontal(|ui| {
-        ui.label(t.log_dir_label);
-        let dir_w = (ui.available_width() - 20.0).max(220.0);
-        ui.add(
-            egui::TextEdit::singleline(&mut state.settings.log_dir_text)
-                .desired_width(dir_w)
-                .hint_text(t.log_dir_hint),
-        );
+    ui.add_enabled_ui(state.settings.draft.service.logging_enabled, |ui| {
+        let lang = state.config.ui.language;
+        ui.horizontal(|ui| {
+            ui.label(t.log_format_label);
+            egui::ComboBox::from_id_salt("log_format_combo")
+                .selected_text(state.settings.draft.service.log_format.label(lang))
+                .show_ui(ui, |ui| {
+                    for fmt in [LogFormat::Text, LogFormat::Binary, LogFormat::Both] {
+                        ui.selectable_value(
+                            &mut state.settings.draft.service.log_format,
+                            fmt,
+                            fmt.label(lang),
+                        );
+                    }
+                });
+        });
+        if state.settings.draft.service.log_format.includes_text() {
+            ui.checkbox(
+                &mut state.settings.draft.service.log_timestamp,
+                t.log_timestamp_chk,
+            );
+            ui.label(RichText::new(t.log_text_note).small().color(Color32::GRAY));
+        }
+        ui.horizontal(|ui| {
+            ui.label(t.log_dir_label);
+            let dir_w = (ui.available_width() - 20.0).max(220.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut state.settings.log_dir_text)
+                    .desired_width(dir_w)
+                    .hint_text(t.log_dir_hint),
+            );
+        });
     });
     if let Some(path) = &state.log_path {
         ui.label(
@@ -1505,18 +1526,13 @@ fn render_settings_logs_wt(
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| t.wt_not_found.to_string());
     ui.label(format!("settings.json: {wt_path}"));
+    ui.label(
+        RichText::new(t.wt_presets_hint)
+            .small()
+            .color(Color32::GRAY),
+    );
     if ui.button(t.wt_install_btn).clicked() {
-        match wt::install_wt_profile(None) {
-            Ok(path) => {
-                state.settings.wt_settings_path = Some(path.clone());
-                state.settings.feedback = format!("OK: {}", path.display());
-                state.settings.feedback_is_error = false;
-            }
-            Err(err) => {
-                state.settings.feedback = err.to_string();
-                state.settings.feedback_is_error = true;
-            }
-        }
+        sync_presets_to_wt(ctx, state, bridge);
     }
 
     ui.add_space(8.0);
@@ -1552,6 +1568,68 @@ fn render_settings_logs_wt(
         }
     } else {
         ui.label(RichText::new(t.import_py_not_found).color(Color32::GRAY));
+    }
+}
+
+fn save_settings_draft(
+    ctx: &egui::Context,
+    state: &mut PopupPanelsState,
+    bridge: &IpcBridge,
+) -> Result<(), ()> {
+    let lang = state.config.ui.language;
+    if let Err(err) = validate_and_apply_settings(&mut state.settings, lang) {
+        state.settings.feedback = err;
+        state.settings.feedback_is_error = true;
+        return Err(());
+    }
+    match bridge.save_config(&state.settings.draft) {
+        Ok(saved) => {
+            state.config = saved.clone();
+            state.settings.draft = saved;
+            theme::apply_theme(ctx, state.config.ui.theme);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(
+                PopupPanel::Settings
+                    .title(state.config.ui.language)
+                    .to_string(),
+            ));
+            Ok(())
+        }
+        Err(err) => {
+            state.settings.feedback = err.to_string();
+            state.settings.feedback_is_error = true;
+            Err(())
+        }
+    }
+}
+
+fn sync_presets_to_wt(ctx: &egui::Context, state: &mut PopupPanelsState, bridge: &IpcBridge) {
+    if save_settings_draft(ctx, state, bridge).is_err() {
+        return;
+    }
+    let lang = state.config.ui.language;
+    match wt::install_wt_profiles(&state.config.profiles, None) {
+        Ok((path, count)) => {
+            state.settings.wt_settings_path = Some(path.clone());
+            state.settings.feedback = match lang {
+                UiLanguage::ZhCn => {
+                    format!(
+                        "已导入 1 个基础入口 + {count} 个串口预设到 {}",
+                        path.display()
+                    )
+                }
+                UiLanguage::En => {
+                    format!(
+                        "Imported 1 launcher + {count} preset(s) into {}",
+                        path.display()
+                    )
+                }
+            };
+            state.settings.feedback_is_error = false;
+        }
+        Err(err) => {
+            state.settings.feedback = err.to_string();
+            state.settings.feedback_is_error = true;
+        }
     }
 }
 

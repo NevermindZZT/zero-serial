@@ -11,6 +11,8 @@ rx_capacity = 8388608
 tx_queue = 256
 max_read_bytes = 65536
 logging_enabled = true
+log_format = "text"
+log_timestamp = true
 log_dir = "logs"
 
 [serial]

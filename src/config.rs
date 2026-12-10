@@ -1,5 +1,5 @@
 use crate::model::{
-    FlowControlConfig, ParityConfig, QuickCommand, SerialProfile, UiLanguage, UiTheme,
+    FlowControlConfig, LogFormat, ParityConfig, QuickCommand, SerialProfile, UiLanguage, UiTheme,
 };
 use anyhow::{bail, Context, Result};
 use directories::ProjectDirs;
@@ -27,6 +27,10 @@ pub struct ServiceConfig {
     pub max_read_bytes: usize,
     #[serde(default = "default_true")]
     pub logging_enabled: bool,
+    #[serde(default)]
+    pub log_format: LogFormat,
+    #[serde(default = "default_true")]
+    pub log_timestamp: bool,
     #[serde(default = "default_log_dir")]
     pub log_dir: Option<PathBuf>,
 }
@@ -42,6 +46,8 @@ impl Default for ServiceConfig {
             tx_queue: default_tx_queue(),
             max_read_bytes: default_max_read_bytes(),
             logging_enabled: true,
+            log_format: LogFormat::default(),
+            log_timestamp: true,
             log_dir: default_log_dir(),
         }
     }
@@ -289,6 +295,8 @@ impl Config {
                     tx_queue: legacy.tx_queue,
                     max_read_bytes: legacy.max_read_bytes,
                     logging_enabled: true,
+                    log_format: LogFormat::default(),
+                    log_timestamp: true,
                     log_dir: legacy.log_dir.or_else(default_log_dir),
                 },
                 serial: SerialDefaults::default(),

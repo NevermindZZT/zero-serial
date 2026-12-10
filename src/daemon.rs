@@ -1,4 +1,5 @@
 use crate::config::{self, Config};
+use crate::logging::LogOptions;
 use crate::model::{
     PortInfo, QuickCommand, ReadResult, RuntimeInfo, SerialProfile, SessionStatus, DEFAULT_SESSION,
 };
@@ -16,6 +17,7 @@ use uuid::Uuid;
 pub enum DaemonEvent {
     SessionConnected {
         session: String,
+        profile_name: String,
         port: String,
         baudrate: u32,
     },
@@ -247,6 +249,11 @@ impl Daemon {
 
         let cfg = self.config_snapshot().await;
         let log_dir = cfg.effective_log_dir();
+        let log_options = LogOptions {
+            format: cfg.service.log_format,
+            timestamp: cfg.service.log_timestamp,
+        };
+        let profile_name_copy = profile.name.clone();
         let port_copy = profile.port.clone();
         let baud_copy = profile.baudrate;
         let opened = Session::open(
@@ -255,6 +262,7 @@ impl Daemon {
             cfg.service.rx_capacity,
             cfg.service.tx_queue,
             log_dir.as_deref(),
+            log_options,
         )
         .await;
         let session = match opened {
@@ -282,6 +290,7 @@ impl Daemon {
         self.reservations.lock().await.remove(&id);
         let _ = self.events.send(DaemonEvent::SessionConnected {
             session: id,
+            profile_name: profile_name_copy,
             port: port_copy,
             baudrate: baud_copy,
         });

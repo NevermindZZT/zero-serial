@@ -61,17 +61,24 @@ zero-serial bridge --profile linux-uart
 
 ### 3. 集成到 Windows Terminal
 
-一键将 **"Zero Serial"** 配置写入 Windows Terminal `settings.json`：
+一键将 **"Zero Serial"** 主入口以及配置中的**所有串口预设（`[[profiles]]`）**导入 Windows Terminal `settings.json`，在终端下拉菜单中点击即可直连对应串口：
 
 ```powershell
-# 预览生成的 Profile JSON
+# 预览生成的入口与串口预设 JSON
 zero-serial wt-profile
 
-# 自动写入/更新到 Windows Terminal settings.json（自动创建 .bak 备份）
+# 自动导入/同步主入口 + 所有串口预设到 Windows Terminal settings.json（自动创建 .bak 备份）
 zero-serial wt-profile --install
 ```
 
-也可以直接在 **`Ctrl+K` → Logs & Windows Terminal** 页面点击按钮一键安装。
+也可以直接在 **`Ctrl+K` → 串口预设** 或 **`Ctrl+K` → 日志与 Windows Terminal** 页面点击 **“导入串口预设到 Windows Terminal”** 完成同步（增删改预设后再次点击即可同步更新）。
+
+### 4. 会话日志（纯文本 / 二进制 / 同时保存）
+
+可在 **`Ctrl+K` → 日志与 Windows Terminal**（或 `config.toml` 的 `[service]`）中按需配置：
+- **纯文本终端日志（`text` / `.log`）**：**只记录实际显示在终端上的字符**（自动过滤 ANSI/VT 控制序列与不可见控制字符），并支持勾选 **按本地时间每行添加时间戳**（`[YYYY-MM-DD HH:MM:SS.mmm] `）。
+- **二进制抓包日志（`binary` / `.zstlog`）**：完整保留原始 RX/TX 字节流与方向帧头。
+- **同时保存（`both`）**：同步写入 `.log` 与 `.zstlog`。
 
 ---
 
@@ -112,9 +119,9 @@ http://127.0.0.1:18899/mcp
 | `read` | 基于游标从 RX 环形缓冲区有界读取（返回 `cursor`、`available_cursor`、`available_from`、`gap`、`truncated`） |
 | `list_quick_cmds` | 获取 UI 中配置的快捷指令列表 |
 | `run_quick_cmd` | 按名称执行已配置的快捷指令 |
-| `log_path` | 返回会话对应的二进制 `.zstlog` 抓包文件路径 |
-| `read_log_tail` | 刷盘并读取二进制抓包日志末尾记录 |
-| `save_log` | 刷盘并返回或复制二进制抓包文件 |
+| `log_path` | 返回当前会话日志文件路径（`.log` 或 `.zstlog`） |
+| `read_log_tail` | 刷盘并读取 `.log` 或 `.zstlog` 末尾记录/文本行 |
+| `save_log` | 刷盘并返回或复制当前日志文件 |
 
 ---
 

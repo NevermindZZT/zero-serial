@@ -51,6 +51,36 @@ impl FlowControlConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LogFormat {
+    #[default]
+    Binary,
+    Text,
+    Both,
+}
+
+impl LogFormat {
+    pub fn label(&self, lang: UiLanguage) -> &'static str {
+        match (self, lang) {
+            (Self::Binary, UiLanguage::ZhCn) => "二进制抓包 (.zstlog)",
+            (Self::Binary, UiLanguage::En) => "Binary Capture (.zstlog)",
+            (Self::Text, UiLanguage::ZhCn) => "纯文本终端日志 (.log)",
+            (Self::Text, UiLanguage::En) => "Plain Text Terminal Log (.log)",
+            (Self::Both, UiLanguage::ZhCn) => "同时保存 (.log + .zstlog)",
+            (Self::Both, UiLanguage::En) => "Both (.log + .zstlog)",
+        }
+    }
+
+    pub fn includes_binary(&self) -> bool {
+        matches!(self, Self::Binary | Self::Both)
+    }
+
+    pub fn includes_text(&self) -> bool {
+        matches!(self, Self::Text | Self::Both)
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum UiTheme {

@@ -219,7 +219,12 @@ pub async fn run_bridge(
             _ = &mut output_task => break,
             ev = daemon_events.recv() => {
                 match ev {
-                    Ok(DaemonEvent::SessionConnected { session: ev_sess, port, baudrate }) if ev_sess == session => {
+                    Ok(DaemonEvent::SessionConnected {
+                        session: ev_sess,
+                        profile_name,
+                        port,
+                        baudrate,
+                    }) if ev_sess == session => {
                         if let Some(task) = rx_forwarder.take() {
                             task.abort();
                         }
@@ -227,7 +232,12 @@ pub async fn run_bridge(
                             rx_forwarder = Some(spawn_rx_forwarder(rx, out_tx.clone()));
                         }
                         notified_unconnected = false;
-                        wt::set_terminal_title(&format!("zero-serial · {port} @ {baudrate}"));
+                        let title = if matches!(profile_name.as_str(), "" | "manual" | "cli" | "local") {
+                            format!("zero-serial · {port} @ {baudrate}")
+                        } else {
+                            format!("{profile_name} · {port} @ {baudrate}")
+                        };
+                        wt::set_terminal_title(&title);
                         notify(&out_tx, &format!("Connected {port} @ {baudrate}")).await;
                     }
                     Ok(DaemonEvent::SessionDisconnected { session: ev_sess }) if ev_sess == session => {

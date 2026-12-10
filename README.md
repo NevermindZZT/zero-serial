@@ -62,17 +62,24 @@ Inside any popup window, press **`Esc`** to close and return keyboard focus imme
 
 ### 3. Integrate with Windows Terminal
 
-Install the **"Zero Serial"** profile into Windows Terminal `settings.json`:
+Import the base **"Zero Serial"** launcher and **every saved serial preset (`[[profiles]]`)** into Windows Terminal `settings.json` so you can open any serial connection directly from the Windows Terminal dropdown menu:
 
 ```powershell
-# Preview profile JSON
+# Preview generated launcher + preset profiles JSON
 zero-serial wt-profile
 
-# Install or update Windows Terminal profile (creates settings.json.bak)
+# Install or sync launcher + all serial presets into Windows Terminal settings.json (creates settings.json.bak)
 zero-serial wt-profile --install
 ```
 
-You can also click **"Install / Update 'Zero Serial' Profile in Windows Terminal"** inside **`Ctrl+K` → Logs & Windows Terminal**.
+You can also click **"Import Serial Presets to Windows Terminal"** inside **`Ctrl+K` → Serial Profiles** or **`Ctrl+K` → Logs & Windows Terminal**.
+
+### 4. Session Logging (Plain Text / Binary / Both)
+
+In **`Ctrl+K` → Logs & Windows Terminal** (or `[service]` in `config.toml`), choose how session logs are recorded:
+- **`text` (`.log`)**: Records **only the characters actually displayed in the terminal** (streaming UTF-8 + strips ANSI/VT escape sequences and C0/C1 control codes), with **optional per-line local timestamps** (`[YYYY-MM-DD HH:MM:SS.mmm] `).
+- **`binary` (`.zstlog`)**: Raw lossless packet capture with RX/TX direction and microsecond timestamps.
+- **`both`**: Writes both `.log` and `.zstlog` simultaneously.
 
 ---
 
@@ -113,9 +120,9 @@ Client configuration example (also generated live in `Ctrl+K` → **MCP & Servic
 | `read` | Cursor-based bounded read from the RX ring (`cursor`, `available_cursor`, `available_from`, `gap`, `truncated`) |
 | `list_quick_cmds` | List UI-configured quick commands |
 | `run_quick_cmd` | Execute a configured quick command by name |
-| `log_path` | Return the binary `.zstlog` capture file path |
-| `read_log_tail` | Flush and read bounded tail records from `.zstlog` |
-| `save_log` | Flush and return or copy the binary capture file |
+| `log_path` | Return the active session log file path (`.log` or `.zstlog`) |
+| `read_log_tail` | Flush and read bounded tail records/lines from `.log` or `.zstlog` |
+| `save_log` | Flush and return or copy the active log file |
 
 ---
 

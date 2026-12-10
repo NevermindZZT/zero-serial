@@ -1,4 +1,4 @@
-use crate::logging::{self, Direction, LogHandle};
+use crate::logging::{self, Direction, LogHandle, LogOptions};
 use crate::model::{FlowControlConfig, ParityConfig, ReadResult, SerialProfile, SessionStatus};
 use crate::rx_store::RxStore;
 use anyhow::{bail, Context, Result};
@@ -36,6 +36,7 @@ impl Session {
         rx_capacity: usize,
         tx_queue: usize,
         log_dir: Option<&std::path::Path>,
+        log_options: LogOptions,
     ) -> Result<Arc<Self>> {
         validate_profile(&profile)?;
         let mut builder = tokio_serial::new(profile.port.clone(), profile.baudrate);
@@ -51,7 +52,7 @@ impl Session {
         let (tx, tx_receiver) = mpsc::channel(tx_queue.max(1));
         let (stop, stop_receiver) = watch::channel(false);
         let (events, _) = broadcast::channel(256);
-        let log = logging::spawn(log_dir, &id)?;
+        let log = logging::spawn(log_dir, &id, log_options)?;
         let session = Arc::new(Self {
             id,
             profile,

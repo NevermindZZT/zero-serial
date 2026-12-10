@@ -277,17 +277,25 @@ async fn async_main(command: Option<Command>) -> Result<()> {
             .await
         }
         Some(Command::WtProfile { install }) => {
+            let config = Config::load()?;
             if install {
-                let path = wt::install_wt_profile(None)?;
-                println!("Installed 'Zero Serial' profile into {}", path.display());
+                let (path, count) = wt::install_wt_profiles(&config.profiles, None)?;
+                println!(
+                    "Installed 'Zero Serial' + {count} serial preset(s) into {}",
+                    path.display()
+                );
             } else {
-                let snippet = serde_json::to_string_pretty(&wt::build_wt_profile(None))?;
+                let profiles = wt::build_wt_profiles(&config.profiles, None);
+                let snippet = serde_json::to_string_pretty(&profiles)?;
                 if let Some(path) = wt::find_wt_settings_path() {
                     println!("Detected Windows Terminal settings: {}", path.display());
                 } else {
                     println!("Windows Terminal settings.json was not auto-detected.");
                 }
-                println!("Profile snippet (use --install to write automatically):\n{snippet}");
+                println!(
+                    "Profile list ({} entries; use --install to sync automatically):\n{snippet}",
+                    profiles.len()
+                );
             }
             Ok(())
         }
