@@ -6,9 +6,9 @@ use crate::model::{
 };
 use crate::ui::i18n;
 use crate::ui::ipc_bridge::{IpcBridge, PopupPanel, SnapshotData};
-use crate::ui::theme;
+use crate::ui::theme::{self, ThemePalette};
 use crate::wt;
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke};
 use std::path::PathBuf;
 
 pub const BAUDRATE_PRESETS: &[u32] = &[
@@ -271,6 +271,73 @@ fn toggle_language(
     ctx.send_viewport_cmd(egui::ViewportCommand::Title(panel.title(next).to_string()));
 }
 
+fn winui_interactive_row(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    id_salt: (&str, usize),
+    selected: bool,
+    pad_xy: (i8, i8),
+    add_contents: impl FnOnce(&mut egui::Ui, f32),
+) -> egui::Response {
+    let full_w = ui.available_width().max(120.0);
+    let inner_w = (full_w - f32::from(pad_xy.0) * 2.0).max(80.0);
+    let bg_idx = ui.painter().add(egui::Shape::Noop);
+    let accent_idx = ui.painter().add(egui::Shape::Noop);
+
+    let inner = egui::Frame::NONE
+        .inner_margin(Margin::symmetric(pad_xy.0, pad_xy.1))
+        .show(ui, |ui| {
+            ui.set_min_width(inner_w);
+            ui.set_max_width(inner_w);
+            add_contents(ui, inner_w);
+        });
+
+    let mut rect = inner.response.rect;
+    if rect.width() < full_w {
+        rect.set_right(rect.left() + full_w);
+    }
+
+    let resp = ui.interact(rect, ui.make_persistent_id(id_salt), egui::Sense::click());
+    let bg = if selected {
+        p.card_selected_bg
+    } else if resp.hovered() {
+        p.card_hover_bg
+    } else {
+        p.card_bg
+    };
+    let border = if selected {
+        Stroke::new(1.0_f32, p.accent)
+    } else if resp.hovered() {
+        Stroke::new(1.0_f32, p.control_hover_border)
+    } else {
+        Stroke::new(1.0_f32, p.card_border)
+    };
+
+    ui.painter().set(
+        bg_idx,
+        egui::Shape::rect_filled(rect, CornerRadius::same(6), bg),
+    );
+    ui.painter().add(egui::Shape::rect_stroke(
+        rect,
+        CornerRadius::same(6),
+        border,
+        egui::StrokeKind::Inside,
+    ));
+
+    if selected {
+        let bar_h = (rect.height() - 14.0).clamp(12.0, 26.0);
+        let bar_y = rect.center().y - bar_h * 0.5;
+        let bar_rect =
+            egui::Rect::from_min_size(egui::pos2(rect.left() + 3.0, bar_y), egui::vec2(3.0, bar_h));
+        ui.painter().set(
+            accent_idx,
+            egui::Shape::rect_filled(bar_rect, CornerRadius::same(2), p.accent),
+        );
+    }
+
+    resp
+}
+
 pub fn render_connect_panel(
     ctx: &egui::Context,
     state: &mut PopupPanelsState,
@@ -278,16 +345,34 @@ pub fn render_connect_panel(
 ) -> PanelAction {
     let mut action = PanelAction::None;
     let t = i18n::tr(state.config.ui.language);
+    let p = theme::palette(state.config.ui.theme);
     let is_connected = state
         .status
         .as_ref()
         .is_some_and(|s| s.state == "connected");
 
     egui::TopBottomPanel::top("connect_header")
-        .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(14, 10)))
+        .frame(theme::chrome_header_frame(&p))
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.heading(t.connect_heading);
+                ui.heading(RichText::new(t.connect_heading).color(p.text_primary));
+                ui.add_space(6.0);
+                if is_connected {
+                    let st_port = state
+                        .status
+                        .as_ref()
+                        .and_then(|s| s.port.as_deref())
+                        .unwrap_or("?");
+                    let st_baud = state.status.as_ref().and_then(|s| s.baudrate).unwrap_or(0);
+                    theme::pill_badge(
+                        ui,
+                        p.card_selected_bg,
+                        p.success,
+                        &format!("{st_port} @ {st_baud}"),
+                    );
+                } else {
+                    theme::pill_badge(ui, p.badge_bg, p.text_secondary, t.disconnected);
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button(t.lang_toggle_btn).clicked() {
                         toggle_language(ctx, state, bridge, PopupPanel::Connect);
@@ -299,19 +384,23 @@ pub fn render_connect_panel(
     let enter_connect = ctx.input(|i| i.key_pressed(egui::Key::Enter)) && !is_connected;
 
     egui::TopBottomPanel::bottom("connect_footer")
-        .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(14, 10)))
+        .frame(theme::chrome_footer_frame(&p))
         .show(ctx, |ui| {
-            ui.separator();
-            ui.add_space(4.0);
             let status_color = if state.connect.status_is_error {
-                Color32::from_rgb(240, 100, 110)
+                p.error
             } else if is_connected {
-                Color32::from_rgb(108, 203, 95)
+                p.success
             } else {
-                Color32::GRAY
+                p.text_secondary
             };
-            ui.label(RichText::new(&state.connect.status_msg).color(status_color));
-            ui.add_space(6.0);
+            if !state.connect.status_msg.is_empty() {
+                ui.label(
+                    RichText::new(&state.connect.status_msg)
+                        .small()
+                        .color(status_color),
+                );
+                ui.add_space(6.0);
+            }
 
             ui.horizontal(|ui| {
                 if ui.button(t.save_as_profile).clicked() {
@@ -346,10 +435,9 @@ pub fn render_connect_panel(
                     if ui.button(t.close_esc).clicked() {
                         action = PanelAction::Close;
                     }
-                    let connect_clicked = ui
-                        .add_enabled(!is_connected, egui::Button::new(t.connect_btn))
-                        .clicked()
-                        || enter_connect;
+                    let connect_clicked =
+                        theme::accent_button(ui, &p, !is_connected, t.connect_btn).clicked()
+                            || enter_connect;
                     if connect_clicked {
                         match build_connect_profile(&state.connect, state.config.ui.language) {
                             Ok(profile) => match bridge.connect(profile) {
@@ -391,224 +479,252 @@ pub fn render_connect_panel(
 
     egui::CentralPanel::default()
         .frame(
-            egui::Frame::central_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(14, 6)),
+            egui::Frame::central_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(16, 12)),
         )
         .show(ctx, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                let avail = ui.available_width();
-                egui::Grid::new("connect_grid")
-                    .num_columns(4)
-                    .spacing([10.0, 10.0])
-                    .show(ui, |ui| {
-                        ui.label(t.profile);
-                        let prof_label = if state.connect.selected_profile.is_empty() {
-                            t.manual_profile.to_string()
-                        } else {
-                            state.connect.selected_profile.clone()
-                        };
-                        let mut chosen_profile: Option<String> = None;
-                        egui::ComboBox::from_id_salt("conn_profile")
-                            .width((avail - 95.0).max(200.0))
-                            .selected_text(prof_label)
-                            .show_ui(ui, |ui| {
-                                if ui
-                                    .selectable_label(
-                                        state.connect.selected_profile.is_empty(),
-                                        t.manual_profile,
-                                    )
-                                    .clicked()
-                                {
-                                    chosen_profile = Some(String::new());
-                                }
-                                for p in &state.config.profiles {
-                                    let sel = state.connect.selected_profile == p.name;
-                                    if ui
-                                        .selectable_label(
-                                            sel,
-                                            format!("{} ({} @ {})", p.name, p.port, p.baudrate),
-                                        )
-                                        .clicked()
-                                    {
-                                        chosen_profile = Some(p.name.clone());
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    theme::winui_card(ui, &p, |ui| {
+                        let avail = ui.available_width();
+                        egui::Grid::new("connect_grid_target")
+                            .num_columns(3)
+                            .spacing([10.0, 10.0])
+                            .show(ui, |ui| {
+                                ui.label(t.profile);
+                                let prof_label = if state.connect.selected_profile.is_empty() {
+                                    t.manual_profile.to_string()
+                                } else {
+                                    state.connect.selected_profile.clone()
+                                };
+                                let mut chosen_profile: Option<String> = None;
+                                egui::ComboBox::from_id_salt("conn_profile")
+                                    .width((avail - 100.0).max(200.0))
+                                    .selected_text(prof_label)
+                                    .show_ui(ui, |ui| {
+                                        if ui
+                                            .selectable_label(
+                                                state.connect.selected_profile.is_empty(),
+                                                t.manual_profile,
+                                            )
+                                            .clicked()
+                                        {
+                                            chosen_profile = Some(String::new());
+                                        }
+                                        for prof in &state.config.profiles {
+                                            let sel = state.connect.selected_profile == prof.name;
+                                            if ui
+                                                .selectable_label(
+                                                    sel,
+                                                    format!(
+                                                        "{} ({} @ {})",
+                                                        prof.name, prof.port, prof.baudrate
+                                                    ),
+                                                )
+                                                .clicked()
+                                            {
+                                                chosen_profile = Some(prof.name.clone());
+                                            }
+                                        }
+                                    });
+                                if let Some(name) = chosen_profile {
+                                    state.connect.selected_profile = name.clone();
+                                    if let Some(prof) = state.config.profile(&name) {
+                                        state.connect.port = prof.port;
+                                        state.connect.baudrate = prof.baudrate.to_string();
+                                        state.connect.bytesize = prof.bytesize;
+                                        state.connect.parity = prof.parity;
+                                        state.connect.stopbits = prof.stopbits;
+                                        state.connect.flowcontrol = prof.flowcontrol;
+                                        state.connect.newline_escaped =
+                                            escape_newline(&prof.newline);
                                     }
                                 }
-                            });
-                        if let Some(name) = chosen_profile {
-                            state.connect.selected_profile = name.clone();
-                            if let Some(p) = state.config.profile(&name) {
-                                state.connect.port = p.port;
-                                state.connect.baudrate = p.baudrate.to_string();
-                                state.connect.bytesize = p.bytesize;
-                                state.connect.parity = p.parity;
-                                state.connect.stopbits = p.stopbits;
-                                state.connect.flowcontrol = p.flowcontrol;
-                                state.connect.newline_escaped = escape_newline(&p.newline);
-                            }
-                        }
-                        ui.label("");
-                        ui.label("");
-                        ui.end_row();
+                                ui.label("");
+                                ui.end_row();
 
-                        ui.label(t.port);
-                        let port_display = state
-                            .ports
-                            .iter()
-                            .find(|p| p.port == state.connect.port)
-                            .map(|p| {
-                                if p.description.is_empty() {
-                                    p.port.clone()
-                                } else {
-                                    format!("{} — {}", p.port, p.description)
-                                }
-                            })
-                            .unwrap_or_else(|| {
-                                if state.connect.port.is_empty() {
-                                    t.select_port.to_string()
-                                } else {
-                                    state.connect.port.clone()
-                                }
-                            });
-                        egui::ComboBox::from_id_salt("conn_port")
-                            .width((avail - 175.0).max(180.0))
-                            .selected_text(port_display)
-                            .show_ui(ui, |ui| {
-                                for p in &state.ports {
-                                    let label = if p.description.is_empty() {
-                                        p.port.clone()
-                                    } else {
-                                        format!("{} — {}", p.port, p.description)
-                                    };
-                                    if ui
-                                        .selectable_label(state.connect.port == p.port, label)
-                                        .clicked()
-                                    {
-                                        state.connect.port = p.port.clone();
-                                    }
-                                }
-                            });
-                        if ui.button(t.refresh).clicked() {
-                            match bridge.list_ports() {
-                                Ok(ports) => {
-                                    state.ports = ports;
-                                    if state.connect.port.is_empty() {
-                                        if let Some(first) = state.ports.first() {
-                                            state.connect.port = first.port.clone();
+                                ui.label(t.port);
+                                let port_display = state
+                                    .ports
+                                    .iter()
+                                    .find(|info| info.port == state.connect.port)
+                                    .map(|info| {
+                                        if info.description.is_empty() {
+                                            info.port.clone()
+                                        } else {
+                                            format!("{} — {}", info.port, info.description)
+                                        }
+                                    })
+                                    .unwrap_or_else(|| {
+                                        if state.connect.port.is_empty() {
+                                            t.select_port.to_string()
+                                        } else {
+                                            state.connect.port.clone()
+                                        }
+                                    });
+                                egui::ComboBox::from_id_salt("conn_port")
+                                    .width((avail - 180.0).max(170.0))
+                                    .selected_text(port_display)
+                                    .show_ui(ui, |ui| {
+                                        for info in &state.ports {
+                                            let label = if info.description.is_empty() {
+                                                info.port.clone()
+                                            } else {
+                                                format!("{} — {}", info.port, info.description)
+                                            };
+                                            if ui
+                                                .selectable_label(
+                                                    state.connect.port == info.port,
+                                                    label,
+                                                )
+                                                .clicked()
+                                            {
+                                                state.connect.port = info.port.clone();
+                                            }
+                                        }
+                                    });
+                                if ui.button(t.refresh).clicked() {
+                                    match bridge.list_ports() {
+                                        Ok(ports) => {
+                                            state.ports = ports;
+                                            if state.connect.port.is_empty() {
+                                                if let Some(first) = state.ports.first() {
+                                                    state.connect.port = first.port.clone();
+                                                }
+                                            }
+                                        }
+                                        Err(err) => {
+                                            state.connect.status_msg = err.to_string();
+                                            state.connect.status_is_error = true;
                                         }
                                     }
                                 }
-                                Err(err) => {
-                                    state.connect.status_msg = err.to_string();
-                                    state.connect.status_is_error = true;
-                                }
-                            }
-                        }
-                        ui.label("");
-                        ui.end_row();
-
-                        ui.label(t.baudrate);
-                        ui.add(
-                            egui::TextEdit::singleline(&mut state.connect.baudrate)
-                                .desired_width(120.0),
-                        );
-                        egui::ComboBox::from_id_salt("conn_baud_preset")
-                            .width(100.0)
-                            .selected_text(t.presets)
-                            .show_ui(ui, |ui| {
-                                for &b in BAUDRATE_PRESETS {
-                                    if ui
-                                        .selectable_label(
-                                            state.connect.baudrate == b.to_string(),
-                                            b.to_string(),
-                                        )
-                                        .clicked()
-                                    {
-                                        state.connect.baudrate = b.to_string();
-                                    }
-                                }
+                                ui.end_row();
                             });
-                        ui.label("");
-                        ui.end_row();
-
-                        ui.label(t.data_bits);
-                        egui::ComboBox::from_id_salt("conn_bits")
-                            .width(90.0)
-                            .selected_text(state.connect.bytesize.to_string())
-                            .show_ui(ui, |ui| {
-                                for b in [5u8, 6, 7, 8] {
-                                    ui.selectable_value(
-                                        &mut state.connect.bytesize,
-                                        b,
-                                        b.to_string(),
-                                    );
-                                }
-                            });
-                        ui.label(t.parity);
-                        egui::ComboBox::from_id_salt("conn_parity")
-                            .width(110.0)
-                            .selected_text(state.connect.parity.as_str())
-                            .show_ui(ui, |ui| {
-                                for p in [ParityConfig::None, ParityConfig::Even, ParityConfig::Odd]
-                                {
-                                    ui.selectable_value(&mut state.connect.parity, p, p.as_str());
-                                }
-                            });
-                        ui.end_row();
-
-                        ui.label(t.stop_bits);
-                        egui::ComboBox::from_id_salt("conn_stop")
-                            .width(90.0)
-                            .selected_text(format!("{:.1}", state.connect.stopbits))
-                            .show_ui(ui, |ui| {
-                                for s in [1.0f32, 2.0] {
-                                    ui.selectable_value(
-                                        &mut state.connect.stopbits,
-                                        s,
-                                        format!("{s:.1}"),
-                                    );
-                                }
-                            });
-                        ui.label(t.flow_control);
-                        egui::ComboBox::from_id_salt("conn_flow")
-                            .width(110.0)
-                            .selected_text(state.connect.flowcontrol.as_str())
-                            .show_ui(ui, |ui| {
-                                for f in [
-                                    FlowControlConfig::None,
-                                    FlowControlConfig::Software,
-                                    FlowControlConfig::Hardware,
-                                ] {
-                                    ui.selectable_value(
-                                        &mut state.connect.flowcontrol,
-                                        f,
-                                        f.as_str(),
-                                    );
-                                }
-                            });
-                        ui.end_row();
-
-                        ui.label(t.newline);
-                        egui::ComboBox::from_id_salt("conn_nl")
-                            .width(120.0)
-                            .selected_text(newline_label(&state.connect.newline_escaped, t.none))
-                            .show_ui(ui, |ui| {
-                                for &(val, label) in NEWLINE_ITEMS {
-                                    let shown = if val.is_empty() { t.none } else { label };
-                                    if ui
-                                        .selectable_label(
-                                            state.connect.newline_escaped == val,
-                                            shown,
-                                        )
-                                        .clicked()
-                                    {
-                                        state.connect.newline_escaped = val.to_string();
-                                    }
-                                }
-                            });
-                        ui.label("");
-                        ui.label("");
-                        ui.end_row();
                     });
-            });
+
+                    ui.add_space(10.0);
+
+                    theme::winui_card(ui, &p, |ui| {
+                        egui::Grid::new("connect_grid_line")
+                            .num_columns(4)
+                            .spacing([10.0, 10.0])
+                            .show(ui, |ui| {
+                                ui.label(t.baudrate);
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut state.connect.baudrate)
+                                        .desired_width(120.0),
+                                );
+                                egui::ComboBox::from_id_salt("conn_baud_preset")
+                                    .width(105.0)
+                                    .selected_text(t.presets)
+                                    .show_ui(ui, |ui| {
+                                        for &b in BAUDRATE_PRESETS {
+                                            if ui
+                                                .selectable_label(
+                                                    state.connect.baudrate == b.to_string(),
+                                                    b.to_string(),
+                                                )
+                                                .clicked()
+                                            {
+                                                state.connect.baudrate = b.to_string();
+                                            }
+                                        }
+                                    });
+                                ui.label("");
+                                ui.end_row();
+
+                                ui.label(t.data_bits);
+                                egui::ComboBox::from_id_salt("conn_bits")
+                                    .width(105.0)
+                                    .selected_text(state.connect.bytesize.to_string())
+                                    .show_ui(ui, |ui| {
+                                        for b in [5u8, 6, 7, 8] {
+                                            ui.selectable_value(
+                                                &mut state.connect.bytesize,
+                                                b,
+                                                b.to_string(),
+                                            );
+                                        }
+                                    });
+                                ui.label(t.parity);
+                                egui::ComboBox::from_id_salt("conn_parity")
+                                    .width(115.0)
+                                    .selected_text(state.connect.parity.as_str())
+                                    .show_ui(ui, |ui| {
+                                        for parity in [
+                                            ParityConfig::None,
+                                            ParityConfig::Even,
+                                            ParityConfig::Odd,
+                                        ] {
+                                            ui.selectable_value(
+                                                &mut state.connect.parity,
+                                                parity,
+                                                parity.as_str(),
+                                            );
+                                        }
+                                    });
+                                ui.end_row();
+
+                                ui.label(t.stop_bits);
+                                egui::ComboBox::from_id_salt("conn_stop")
+                                    .width(105.0)
+                                    .selected_text(format!("{:.1}", state.connect.stopbits))
+                                    .show_ui(ui, |ui| {
+                                        for s in [1.0f32, 2.0] {
+                                            ui.selectable_value(
+                                                &mut state.connect.stopbits,
+                                                s,
+                                                format!("{s:.1}"),
+                                            );
+                                        }
+                                    });
+                                ui.label(t.flow_control);
+                                egui::ComboBox::from_id_salt("conn_flow")
+                                    .width(115.0)
+                                    .selected_text(state.connect.flowcontrol.as_str())
+                                    .show_ui(ui, |ui| {
+                                        for f in [
+                                            FlowControlConfig::None,
+                                            FlowControlConfig::Software,
+                                            FlowControlConfig::Hardware,
+                                        ] {
+                                            ui.selectable_value(
+                                                &mut state.connect.flowcontrol,
+                                                f,
+                                                f.as_str(),
+                                            );
+                                        }
+                                    });
+                                ui.end_row();
+
+                                ui.label(t.newline);
+                                egui::ComboBox::from_id_salt("conn_nl")
+                                    .width(120.0)
+                                    .selected_text(newline_label(
+                                        &state.connect.newline_escaped,
+                                        t.none,
+                                    ))
+                                    .show_ui(ui, |ui| {
+                                        for &(val, label) in NEWLINE_ITEMS {
+                                            let shown = if val.is_empty() { t.none } else { label };
+                                            if ui
+                                                .selectable_label(
+                                                    state.connect.newline_escaped == val,
+                                                    shown,
+                                                )
+                                                .clicked()
+                                            {
+                                                state.connect.newline_escaped = val.to_string();
+                                            }
+                                        }
+                                    });
+                                ui.label("");
+                                ui.label("");
+                                ui.end_row();
+                            });
+                    });
+                });
         });
 
     action
@@ -657,6 +773,7 @@ pub fn render_quick_cmds_panel(
 ) -> PanelAction {
     let mut action = PanelAction::None;
     let t = i18n::tr(state.config.ui.language);
+    let p = theme::palette(state.config.ui.theme);
 
     let mut groups: Vec<String> = Vec::new();
     for c in &state.config.quick_commands {
@@ -701,11 +818,14 @@ pub fn render_quick_cmds_panel(
         state.quick.selected_idx = 0;
     }
 
+    let mut arrow_nav = false;
     if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) && !filtered.is_empty() {
         state.quick.selected_idx = (state.quick.selected_idx + 1).min(filtered.len() - 1);
+        arrow_nav = true;
     }
-    if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+    if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) && !filtered.is_empty() {
         state.quick.selected_idx = state.quick.selected_idx.saturating_sub(1);
+        arrow_nav = true;
     }
 
     let mut run_cmd_name: Option<String> = None;
@@ -716,10 +836,10 @@ pub fn render_quick_cmds_panel(
     }
 
     egui::TopBottomPanel::top("quick_header")
-        .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(14, 10)))
+        .frame(theme::chrome_header_frame(&p))
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.heading(t.quick_heading);
+                ui.heading(RichText::new(t.quick_heading).color(p.text_primary));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button(t.lang_toggle_btn).clicked() {
                         toggle_language(ctx, state, bridge, PopupPanel::QuickCmds);
@@ -730,10 +850,11 @@ pub fn render_quick_cmds_panel(
                     }
                 });
             });
-            ui.add_space(6.0);
+            ui.add_space(8.0);
             ui.horizontal(|ui| {
-                ui.label(t.filter_label);
-                let search_w = (ui.available_width() - 130.0).max(160.0);
+                ui.label(RichText::new(t.filter_label).color(p.text_secondary));
+                let combo_w = 132.0;
+                let search_w = (ui.available_width() - combo_w - 10.0).max(180.0);
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut state.quick.search)
                         .desired_width(search_w)
@@ -750,7 +871,7 @@ pub fn render_quick_cmds_panel(
                     .unwrap_or(t.group_all)
                     .to_string();
                 egui::ComboBox::from_id_salt("quick_group_filter")
-                    .width(110.0)
+                    .width(combo_w)
                     .selected_text(selected_group_label)
                     .show_ui(ui, |ui| {
                         if ui
@@ -770,28 +891,27 @@ pub fn render_quick_cmds_panel(
         });
 
     egui::TopBottomPanel::bottom("quick_footer")
-        .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(14, 10)))
+        .frame(theme::chrome_footer_frame(&p))
         .show(ctx, |ui| {
             if !state.quick.status_msg.is_empty() {
                 ui.label(
-                    RichText::new(&state.quick.status_msg).color(Color32::from_rgb(240, 100, 110)),
+                    RichText::new(&state.quick.status_msg)
+                        .small()
+                        .color(p.error),
                 );
+                ui.add_space(4.0);
             }
-            ui.separator();
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(t.quick_footer_hint)
                         .small()
-                        .color(Color32::GRAY),
+                        .color(p.text_secondary),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button(t.close_esc).clicked() {
                         action = PanelAction::Close;
                     }
-                    if ui
-                        .add_enabled(!filtered.is_empty(), egui::Button::new(t.send_btn))
-                        .clicked()
-                    {
+                    if theme::accent_button(ui, &p, !filtered.is_empty(), t.send_btn).clicked() {
                         if let Some(cmd) = filtered.get(state.quick.selected_idx) {
                             run_cmd_name = Some(cmd.name.clone());
                         }
@@ -802,40 +922,87 @@ pub fn render_quick_cmds_panel(
 
     egui::CentralPanel::default()
         .frame(
-            egui::Frame::central_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(14, 6)),
+            egui::Frame::central_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(14, 10)),
         )
         .show(ctx, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                if filtered.is_empty() {
-                    ui.add_space(20.0);
-                    ui.label(RichText::new(t.empty_quick_cmds).color(Color32::GRAY));
-                    return;
-                }
-                for (idx, cmd) in filtered.iter().enumerate() {
-                    let selected = idx == state.quick.selected_idx;
-                    let mode_tag = if cmd.hex_mode { "HEX" } else { "TXT" };
-                    let group_tag = if cmd.group.is_empty() {
-                        String::new()
-                    } else {
-                        format!("[{}] ", cmd.group)
-                    };
-                    let label = format!("{group_tag}{}  ({mode_tag})  {}", cmd.name, cmd.data);
-                    let resp = ui.selectable_label(selected, label);
-                    if resp.clicked() {
-                        state.quick.selected_idx = idx;
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if filtered.is_empty() {
+                        ui.add_space(28.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(RichText::new(t.empty_quick_cmds).color(p.text_secondary));
+                        });
+                        return;
                     }
-                    if resp.double_clicked() {
-                        run_cmd_name = Some(cmd.name.clone());
-                    }
-                    if !cmd.note.is_empty() && selected {
-                        ui.label(
-                            RichText::new(format!("   {}", cmd.note))
-                                .small()
-                                .color(Color32::GRAY),
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    for (idx, cmd) in filtered.iter().enumerate() {
+                        let selected = idx == state.quick.selected_idx;
+                        let resp = winui_interactive_row(
+                            ui,
+                            &p,
+                            ("quick_cmd_row", idx),
+                            selected,
+                            (14, 9),
+                            |ui, inner_w| {
+                                ui.set_width(inner_w);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(&cmd.name).strong().color(p.text_primary),
+                                    );
+                                    if !cmd.group.trim().is_empty() {
+                                        theme::pill_badge(
+                                            ui,
+                                            p.badge_bg,
+                                            p.text_secondary,
+                                            cmd.group.trim(),
+                                        );
+                                    }
+                                    if cmd.hex_mode {
+                                        theme::pill_badge(
+                                            ui,
+                                            p.hex_badge_bg,
+                                            p.hex_badge_fg,
+                                            "HEX",
+                                        );
+                                    } else {
+                                        theme::pill_badge(ui, p.badge_bg, p.text_secondary, "TXT");
+                                    }
+                                    if !cmd.note.trim().is_empty() {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(cmd.note.trim())
+                                                    .small()
+                                                    .color(p.text_muted),
+                                            )
+                                            .truncate(),
+                                        );
+                                    }
+                                });
+                                ui.add_space(3.0);
+                                let payload_preview = cmd.data.trim_end();
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(payload_preview)
+                                            .monospace()
+                                            .small()
+                                            .color(p.text_secondary),
+                                    )
+                                    .wrap(),
+                                );
+                            },
                         );
+                        if resp.clicked() {
+                            state.quick.selected_idx = idx;
+                        }
+                        if resp.double_clicked() {
+                            run_cmd_name = Some(cmd.name.clone());
+                        }
+                        if arrow_nav && selected {
+                            resp.scroll_to_me(Some(egui::Align::Center));
+                        }
                     }
-                }
-            });
+                });
         });
 
     if let Some(name) = run_cmd_name {
@@ -862,61 +1029,53 @@ pub fn render_settings_panel(
 ) -> PanelAction {
     let mut action = PanelAction::None;
     let t = i18n::tr(state.config.ui.language);
+    let p = theme::palette(state.settings.draft.ui.theme);
     let save_hotkey = ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::S));
 
     egui::TopBottomPanel::top("settings_header")
-        .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(14, 10)))
+        .frame(theme::chrome_header_frame(&p))
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.heading(t.settings_heading);
-                ui.separator();
-                ui.selectable_value(
-                    &mut state.settings.tab,
-                    SettingsTab::Profiles,
-                    t.tab_profiles,
-                );
-                ui.selectable_value(
-                    &mut state.settings.tab,
-                    SettingsTab::QuickCmds,
-                    t.tab_quick_cmds,
-                );
-                ui.selectable_value(&mut state.settings.tab, SettingsTab::McpService, t.tab_mcp);
-                ui.selectable_value(
-                    &mut state.settings.tab,
-                    SettingsTab::LogsAndTerminal,
-                    t.tab_logs_wt,
-                );
+                ui.heading(RichText::new(t.settings_heading).color(p.text_primary));
+                ui.add_space(10.0);
+                for (tab, label) in [
+                    (SettingsTab::Profiles, t.tab_profiles),
+                    (SettingsTab::QuickCmds, t.tab_quick_cmds),
+                    (SettingsTab::McpService, t.tab_mcp),
+                    (SettingsTab::LogsAndTerminal, t.tab_logs_wt),
+                ] {
+                    if theme::winui_nav_tab(ui, &p, state.settings.tab == tab, label).clicked() {
+                        state.settings.tab = tab;
+                    }
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button(t.lang_toggle_btn).clicked() {
                         toggle_language(ctx, state, bridge, PopupPanel::Settings);
                     }
                 });
             });
-            ui.separator();
         });
 
     egui::TopBottomPanel::bottom("settings_footer")
-        .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(14, 10)))
+        .frame(theme::chrome_footer_frame(&p))
         .show(ctx, |ui| {
-            ui.separator();
-            ui.add_space(4.0);
             ui.horizontal(|ui| {
                 if !state.settings.feedback.is_empty() {
                     let color = if state.settings.feedback_is_error {
-                        Color32::from_rgb(240, 100, 110)
+                        p.error
                     } else {
-                        Color32::from_rgb(108, 203, 95)
+                        p.success
                     };
-                    ui.label(RichText::new(&state.settings.feedback).color(color));
+                    ui.label(RichText::new(&state.settings.feedback).small().color(color));
                 } else {
                     ui.label(
                         RichText::new(crate::config::config_path().display().to_string())
                             .small()
-                            .color(Color32::GRAY),
+                            .color(p.text_muted),
                     );
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button(t.save_btn).clicked() || save_hotkey {
+                    if theme::accent_button(ui, &p, true, t.save_btn).clicked() || save_hotkey {
                         if save_settings_draft(ctx, state, bridge).is_ok() {
                             state.settings.feedback =
                                 i18n::tr(state.config.ui.language).saved_ok.to_string();
@@ -932,15 +1091,21 @@ pub fn render_settings_panel(
 
     egui::CentralPanel::default()
         .frame(
-            egui::Frame::central_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(14, 8)),
+            egui::Frame::central_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(16, 12)),
         )
-        .show(ctx, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| match state.settings.tab {
-                SettingsTab::Profiles => render_settings_profiles(ctx, ui, state, bridge),
-                SettingsTab::QuickCmds => render_settings_quick_cmds(ui, state),
-                SettingsTab::McpService => render_settings_mcp(ctx, ui, state, bridge),
-                SettingsTab::LogsAndTerminal => render_settings_logs_wt(ctx, ui, state, bridge),
-            });
+        .show(ctx, |ui| match state.settings.tab {
+            SettingsTab::Profiles => render_settings_profiles(ctx, ui, state, bridge, &p),
+            SettingsTab::QuickCmds => render_settings_quick_cmds(ui, state, &p),
+            SettingsTab::McpService => {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| render_settings_mcp(ctx, ui, state, bridge, &p));
+            }
+            SettingsTab::LogsAndTerminal => {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| render_settings_logs_wt(ctx, ui, state, bridge, &p));
+            }
         });
 
     action
@@ -951,6 +1116,7 @@ fn render_settings_profiles(
     ui: &mut egui::Ui,
     state: &mut PopupPanelsState,
     bridge: &IpcBridge,
+    p: &ThemePalette,
 ) {
     let t = i18n::tr(state.config.ui.language);
     let mut trigger_wt_sync = false;
@@ -963,7 +1129,7 @@ fn render_settings_profiles(
                     let default_port = state
                         .ports
                         .first()
-                        .map(|p| p.port.clone())
+                        .map(|pt| pt.port.clone())
                         .unwrap_or_else(|| "COM1".to_string());
                     s.draft
                         .profiles
@@ -997,176 +1163,220 @@ fn render_settings_profiles(
                     )
                     .clicked()
                 {
-                    if let Some(p) = s.draft.profiles.get(s.selected_profile_idx) {
-                        s.draft.serial.default_profile = Some(p.name.clone());
+                    if let Some(prof) = s.draft.profiles.get(s.selected_profile_idx) {
+                        s.draft.serial.default_profile = Some(prof.name.clone());
                     }
                 }
             });
             cols[0].add_space(6.0);
 
+            let list_h = (cols[0].available_height() - 68.0).max(160.0);
             let mut newly_selected: Option<usize> = None;
-            for (idx, p) in s.draft.profiles.iter().enumerate() {
-                let star = if s.draft.serial.default_profile.as_deref() == Some(&p.name) {
-                    "★ "
-                } else {
-                    ""
-                };
-                let label = format!("{star}{} ({} @ {})", p.name, p.port, p.baudrate);
-                if cols[0]
-                    .selectable_label(idx == s.selected_profile_idx, label)
-                    .clicked()
-                {
-                    newly_selected = Some(idx);
-                }
-            }
+            egui::ScrollArea::vertical()
+                .id_salt("settings_prof_list")
+                .max_height(list_h)
+                .auto_shrink([false, false])
+                .show(&mut cols[0], |ui| {
+                    ui.spacing_mut().item_spacing.y = 5.0;
+                    for (idx, prof) in s.draft.profiles.iter().enumerate() {
+                        let is_default =
+                            s.draft.serial.default_profile.as_deref() == Some(&prof.name);
+                        let resp = winui_interactive_row(
+                            ui,
+                            p,
+                            ("settings_prof_row", idx),
+                            idx == s.selected_profile_idx,
+                            (12, 7),
+                            |ui, _inner_w| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(&prof.name).strong().color(p.text_primary),
+                                    );
+                                    if is_default {
+                                        theme::pill_badge(
+                                            ui,
+                                            p.card_selected_bg,
+                                            p.accent,
+                                            "★ Default",
+                                        );
+                                    }
+                                });
+                                ui.label(
+                                    RichText::new(format!("{} @ {}", prof.port, prof.baudrate))
+                                        .small()
+                                        .color(p.text_secondary),
+                                );
+                            },
+                        );
+                        if resp.clicked() {
+                            newly_selected = Some(idx);
+                        }
+                    }
+                });
             if let Some(idx) = newly_selected {
                 s.selected_profile_idx = idx;
                 s.sync_profile_fields();
             }
 
-            cols[0].add_space(12.0);
+            cols[0].add_space(10.0);
             cols[0].checkbox(&mut s.draft.serial.auto_connect, t.auto_connect_chk);
             cols[0].add_space(6.0);
             if cols[0].button(t.wt_install_btn).clicked() {
                 trigger_wt_sync = true;
             }
 
-            let right_w = cols[1].available_width();
-            let field_w = (right_w - 110.0).max(160.0);
-            if let Some(p) = s.draft.profiles.get_mut(s.selected_profile_idx) {
-                egui::Grid::new("prof_form_grid")
-                    .num_columns(2)
-                    .spacing([8.0, 8.0])
-                    .show(&mut cols[1], |ui| {
-                        ui.label(t.name_label);
-                        ui.add(egui::TextEdit::singleline(&mut p.name).desired_width(field_w));
-                        ui.end_row();
-
-                        ui.label(t.port);
-                        ui.horizontal(|ui| {
+            theme::winui_card(&mut cols[1], p, |ui| {
+                let field_w = (ui.available_width() - 96.0).max(160.0);
+                if let Some(prof) = s.draft.profiles.get_mut(s.selected_profile_idx) {
+                    egui::Grid::new("prof_form_grid")
+                        .num_columns(2)
+                        .spacing([8.0, 8.0])
+                        .show(ui, |ui| {
+                            ui.label(t.name_label);
                             ui.add(
-                                egui::TextEdit::singleline(&mut p.port)
-                                    .desired_width((field_w - 86.0).max(90.0)),
+                                egui::TextEdit::singleline(&mut prof.name).desired_width(field_w),
                             );
-                            egui::ComboBox::from_id_salt("prof_port_pick")
-                                .width(78.0)
-                                .selected_text(t.pick_port_btn)
-                                .show_ui(ui, |ui| {
-                                    for info in &state.ports {
-                                        if ui
-                                            .selectable_label(p.port == info.port, &info.port)
-                                            .clicked()
-                                        {
-                                            p.port = info.port.clone();
+                            ui.end_row();
+
+                            ui.label(t.port);
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut prof.port)
+                                        .desired_width((field_w - 86.0).max(90.0)),
+                                );
+                                egui::ComboBox::from_id_salt("prof_port_pick")
+                                    .width(78.0)
+                                    .selected_text(t.pick_port_btn)
+                                    .show_ui(ui, |ui| {
+                                        for info in &state.ports {
+                                            if ui
+                                                .selectable_label(
+                                                    prof.port == info.port,
+                                                    &info.port,
+                                                )
+                                                .clicked()
+                                            {
+                                                prof.port = info.port.clone();
+                                            }
                                         }
+                                    });
+                            });
+                            ui.end_row();
+
+                            ui.label(t.baudrate);
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut s.prof_baud_text)
+                                        .desired_width((field_w - 86.0).max(90.0)),
+                                );
+                                if let Ok(b) = s.prof_baud_text.trim().parse::<u32>() {
+                                    if b > 0 {
+                                        prof.baudrate = b;
+                                    }
+                                }
+                                egui::ComboBox::from_id_salt("prof_baud_pick")
+                                    .width(78.0)
+                                    .selected_text(t.presets)
+                                    .show_ui(ui, |ui| {
+                                        for &b in BAUDRATE_PRESETS {
+                                            if ui
+                                                .selectable_label(prof.baudrate == b, b.to_string())
+                                                .clicked()
+                                            {
+                                                prof.baudrate = b;
+                                                s.prof_baud_text = b.to_string();
+                                            }
+                                        }
+                                    });
+                            });
+                            ui.end_row();
+
+                            ui.label(t.data_bits);
+                            egui::ComboBox::from_id_salt("prof_bits")
+                                .width(field_w)
+                                .selected_text(prof.bytesize.to_string())
+                                .show_ui(ui, |ui| {
+                                    for b in [5u8, 6, 7, 8] {
+                                        ui.selectable_value(&mut prof.bytesize, b, b.to_string());
                                     }
                                 });
-                        });
-                        ui.end_row();
+                            ui.end_row();
 
-                        ui.label(t.baudrate);
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut s.prof_baud_text)
-                                    .desired_width((field_w - 86.0).max(90.0)),
-                            );
-                            if let Ok(b) = s.prof_baud_text.trim().parse::<u32>() {
-                                if b > 0 {
-                                    p.baudrate = b;
-                                }
-                            }
-                            egui::ComboBox::from_id_salt("prof_baud_pick")
-                                .width(78.0)
-                                .selected_text(t.presets)
+                            ui.label(t.parity);
+                            egui::ComboBox::from_id_salt("prof_parity")
+                                .width(field_w)
+                                .selected_text(prof.parity.as_str())
                                 .show_ui(ui, |ui| {
-                                    for &b in BAUDRATE_PRESETS {
-                                        if ui
-                                            .selectable_label(p.baudrate == b, b.to_string())
-                                            .clicked()
-                                        {
-                                            p.baudrate = b;
-                                            s.prof_baud_text = b.to_string();
-                                        }
-                                    }
-                                });
-                        });
-                        ui.end_row();
-
-                        ui.label(t.data_bits);
-                        egui::ComboBox::from_id_salt("prof_bits")
-                            .width(field_w)
-                            .selected_text(p.bytesize.to_string())
-                            .show_ui(ui, |ui| {
-                                for b in [5u8, 6, 7, 8] {
-                                    ui.selectable_value(&mut p.bytesize, b, b.to_string());
-                                }
-                            });
-                        ui.end_row();
-
-                        ui.label(t.parity);
-                        egui::ComboBox::from_id_salt("prof_parity")
-                            .width(field_w)
-                            .selected_text(p.parity.as_str())
-                            .show_ui(ui, |ui| {
-                                for opt in
-                                    [ParityConfig::None, ParityConfig::Even, ParityConfig::Odd]
-                                {
-                                    ui.selectable_value(&mut p.parity, opt, opt.as_str());
-                                }
-                            });
-                        ui.end_row();
-
-                        ui.label(t.stop_bits);
-                        egui::ComboBox::from_id_salt("prof_stop")
-                            .width(field_w)
-                            .selected_text(format!("{:.1}", p.stopbits))
-                            .show_ui(ui, |ui| {
-                                for opt in [1.0f32, 2.0] {
-                                    ui.selectable_value(&mut p.stopbits, opt, format!("{opt:.1}"));
-                                }
-                            });
-                        ui.end_row();
-
-                        ui.label(t.flow_control);
-                        egui::ComboBox::from_id_salt("prof_flow")
-                            .width(field_w)
-                            .selected_text(p.flowcontrol.as_str())
-                            .show_ui(ui, |ui| {
-                                for opt in [
-                                    FlowControlConfig::None,
-                                    FlowControlConfig::Software,
-                                    FlowControlConfig::Hardware,
-                                ] {
-                                    ui.selectable_value(&mut p.flowcontrol, opt, opt.as_str());
-                                }
-                            });
-                        ui.end_row();
-
-                        ui.label(t.newline);
-                        egui::ComboBox::from_id_salt("prof_nl")
-                            .width(field_w)
-                            .selected_text(newline_label(&s.prof_newline_escaped, t.none))
-                            .show_ui(ui, |ui| {
-                                for &(val, label) in NEWLINE_ITEMS {
-                                    let shown = if val.is_empty() { t.none } else { label };
-                                    if ui
-                                        .selectable_label(s.prof_newline_escaped == val, shown)
-                                        .clicked()
+                                    for opt in
+                                        [ParityConfig::None, ParityConfig::Even, ParityConfig::Odd]
                                     {
-                                        s.prof_newline_escaped = val.to_string();
-                                        p.newline = unescape_text(val);
+                                        ui.selectable_value(&mut prof.parity, opt, opt.as_str());
                                     }
-                                }
-                            });
-                        ui.end_row();
+                                });
+                            ui.end_row();
 
-                        ui.label(t.note_label);
-                        ui.add(egui::TextEdit::singleline(&mut p.note).desired_width(field_w));
-                        ui.end_row();
-                    });
-            } else {
-                cols[1].label(RichText::new(t.empty_profiles_hint).color(Color32::GRAY));
-            }
+                            ui.label(t.stop_bits);
+                            egui::ComboBox::from_id_salt("prof_stop")
+                                .width(field_w)
+                                .selected_text(format!("{:.1}", prof.stopbits))
+                                .show_ui(ui, |ui| {
+                                    for opt in [1.0f32, 2.0] {
+                                        ui.selectable_value(
+                                            &mut prof.stopbits,
+                                            opt,
+                                            format!("{opt:.1}"),
+                                        );
+                                    }
+                                });
+                            ui.end_row();
+
+                            ui.label(t.flow_control);
+                            egui::ComboBox::from_id_salt("prof_flow")
+                                .width(field_w)
+                                .selected_text(prof.flowcontrol.as_str())
+                                .show_ui(ui, |ui| {
+                                    for opt in [
+                                        FlowControlConfig::None,
+                                        FlowControlConfig::Software,
+                                        FlowControlConfig::Hardware,
+                                    ] {
+                                        ui.selectable_value(
+                                            &mut prof.flowcontrol,
+                                            opt,
+                                            opt.as_str(),
+                                        );
+                                    }
+                                });
+                            ui.end_row();
+
+                            ui.label(t.newline);
+                            egui::ComboBox::from_id_salt("prof_nl")
+                                .width(field_w)
+                                .selected_text(newline_label(&s.prof_newline_escaped, t.none))
+                                .show_ui(ui, |ui| {
+                                    for &(val, label) in NEWLINE_ITEMS {
+                                        let shown = if val.is_empty() { t.none } else { label };
+                                        if ui
+                                            .selectable_label(s.prof_newline_escaped == val, shown)
+                                            .clicked()
+                                        {
+                                            s.prof_newline_escaped = val.to_string();
+                                            prof.newline = unescape_text(val);
+                                        }
+                                    }
+                                });
+                            ui.end_row();
+
+                            ui.label(t.note_label);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut prof.note).desired_width(field_w),
+                            );
+                            ui.end_row();
+                        });
+                } else {
+                    ui.label(RichText::new(t.empty_profiles_hint).color(p.text_secondary));
+                }
+            });
         });
     }
     if trigger_wt_sync {
@@ -1174,7 +1384,7 @@ fn render_settings_profiles(
     }
 }
 
-fn render_settings_quick_cmds(ui: &mut egui::Ui, state: &mut PopupPanelsState) {
+fn render_settings_quick_cmds(ui: &mut egui::Ui, state: &mut PopupPanelsState, p: &ThemePalette) {
     let t = i18n::tr(state.config.ui.language);
     let s = &mut state.settings;
     ui.columns(2, |cols| {
@@ -1223,81 +1433,103 @@ fn render_settings_quick_cmds(ui: &mut egui::Ui, state: &mut PopupPanelsState) {
         });
         cols[0].add_space(6.0);
 
+        let list_h = cols[0].available_height().max(180.0);
         let mut newly_selected: Option<usize> = None;
-        for (idx, c) in s.draft.quick_commands.iter().enumerate() {
-            let tag = if c.hex_mode { "HEX" } else { "TXT" };
-            let grp = if c.group.is_empty() {
-                String::new()
-            } else {
-                format!("[{}] ", c.group)
-            };
-            if cols[0]
-                .selectable_label(
-                    idx == s.selected_cmd_idx,
-                    format!("{grp}{} ({tag})", c.name),
-                )
-                .clicked()
-            {
-                newly_selected = Some(idx);
-            }
-        }
+        egui::ScrollArea::vertical()
+            .id_salt("settings_cmd_list")
+            .max_height(list_h)
+            .auto_shrink([false, false])
+            .show(&mut cols[0], |ui| {
+                ui.spacing_mut().item_spacing.y = 5.0;
+                for (idx, c) in s.draft.quick_commands.iter().enumerate() {
+                    let resp = winui_interactive_row(
+                        ui,
+                        p,
+                        ("settings_cmd_row", idx),
+                        idx == s.selected_cmd_idx,
+                        (12, 7),
+                        |ui, _inner_w| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&c.name).strong().color(p.text_primary));
+                                if !c.group.trim().is_empty() {
+                                    theme::pill_badge(
+                                        ui,
+                                        p.badge_bg,
+                                        p.text_secondary,
+                                        c.group.trim(),
+                                    );
+                                }
+                                if c.hex_mode {
+                                    theme::pill_badge(ui, p.hex_badge_bg, p.hex_badge_fg, "HEX");
+                                } else {
+                                    theme::pill_badge(ui, p.badge_bg, p.text_secondary, "TXT");
+                                }
+                            });
+                        },
+                    );
+                    if resp.clicked() {
+                        newly_selected = Some(idx);
+                    }
+                }
+            });
         if let Some(idx) = newly_selected {
             s.selected_cmd_idx = idx;
             s.sync_cmd_fields();
         }
 
-        let right_w = cols[1].available_width();
-        let field_w = (right_w - 110.0).max(160.0);
-        if let Some(c) = s.draft.quick_commands.get_mut(s.selected_cmd_idx) {
-            egui::Grid::new("cmd_form_grid")
-                .num_columns(2)
-                .spacing([8.0, 8.0])
-                .show(&mut cols[1], |ui| {
-                    ui.label(t.name_label);
-                    ui.add(egui::TextEdit::singleline(&mut c.name).desired_width(field_w));
-                    ui.end_row();
+        theme::winui_card(&mut cols[1], p, |ui| {
+            let field_w = (ui.available_width() - 96.0).max(160.0);
+            if let Some(c) = s.draft.quick_commands.get_mut(s.selected_cmd_idx) {
+                egui::Grid::new("cmd_form_grid")
+                    .num_columns(2)
+                    .spacing([8.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label(t.name_label);
+                        ui.add(egui::TextEdit::singleline(&mut c.name).desired_width(field_w));
+                        ui.end_row();
 
-                    ui.label(t.group_label);
-                    ui.add(egui::TextEdit::singleline(&mut c.group).desired_width(field_w));
-                    ui.end_row();
+                        ui.label(t.group_label);
+                        ui.add(egui::TextEdit::singleline(&mut c.group).desired_width(field_w));
+                        ui.end_row();
 
-                    ui.label(t.payload_label);
-                    ui.add(
-                        egui::TextEdit::multiline(&mut c.data)
-                            .desired_rows(4)
-                            .desired_width(field_w),
-                    );
-                    ui.end_row();
+                        ui.label(t.payload_label);
+                        ui.add(
+                            egui::TextEdit::multiline(&mut c.data)
+                                .desired_rows(4)
+                                .desired_width(field_w),
+                        );
+                        ui.end_row();
 
-                    ui.label("");
-                    ui.checkbox(&mut c.hex_mode, t.hex_mode_chk);
-                    ui.end_row();
+                        ui.label("");
+                        ui.checkbox(&mut c.hex_mode, t.hex_mode_chk);
+                        ui.end_row();
 
-                    ui.label(t.newline);
-                    egui::ComboBox::from_id_salt("cmd_nl")
-                        .width(field_w)
-                        .selected_text(newline_label(&s.cmd_newline_escaped, t.none))
-                        .show_ui(ui, |ui| {
-                            for &(val, label) in NEWLINE_ITEMS {
-                                let shown = if val.is_empty() { t.none } else { label };
-                                if ui
-                                    .selectable_label(s.cmd_newline_escaped == val, shown)
-                                    .clicked()
-                                {
-                                    s.cmd_newline_escaped = val.to_string();
-                                    c.newline = unescape_text(val);
+                        ui.label(t.newline);
+                        egui::ComboBox::from_id_salt("cmd_nl")
+                            .width(field_w)
+                            .selected_text(newline_label(&s.cmd_newline_escaped, t.none))
+                            .show_ui(ui, |ui| {
+                                for &(val, label) in NEWLINE_ITEMS {
+                                    let shown = if val.is_empty() { t.none } else { label };
+                                    if ui
+                                        .selectable_label(s.cmd_newline_escaped == val, shown)
+                                        .clicked()
+                                    {
+                                        s.cmd_newline_escaped = val.to_string();
+                                        c.newline = unescape_text(val);
+                                    }
                                 }
-                            }
-                        });
-                    ui.end_row();
+                            });
+                        ui.end_row();
 
-                    ui.label(t.note_label);
-                    ui.add(egui::TextEdit::singleline(&mut c.note).desired_width(field_w));
-                    ui.end_row();
-                });
-        } else {
-            cols[1].label(RichText::new(t.empty_cmds_edit_hint).color(Color32::GRAY));
-        }
+                        ui.label(t.note_label);
+                        ui.add(egui::TextEdit::singleline(&mut c.note).desired_width(field_w));
+                        ui.end_row();
+                    });
+            } else {
+                ui.label(RichText::new(t.empty_cmds_edit_hint).color(p.text_secondary));
+            }
+        });
     });
 }
 
@@ -1306,6 +1538,7 @@ fn render_settings_mcp(
     ui: &mut egui::Ui,
     state: &mut PopupPanelsState,
     bridge: &IpcBridge,
+    p: &ThemePalette,
 ) {
     let t = i18n::tr(state.config.ui.language);
     let endpoint = state
@@ -1320,115 +1553,137 @@ fn render_settings_mcp(
         .or_else(|| state.settings.draft.service.mcp_token.clone())
         .unwrap_or_default();
 
-    ui.checkbox(
-        &mut state.settings.draft.service.mcp_enabled,
-        t.enable_mcp_chk,
-    );
-    ui.add_space(4.0);
+    theme::winui_card(ui, p, |ui| {
+        ui.checkbox(
+            &mut state.settings.draft.service.mcp_enabled,
+            t.enable_mcp_chk,
+        );
+        ui.add_space(6.0);
 
-    egui::Grid::new("mcp_grid")
-        .num_columns(2)
-        .spacing([12.0, 8.0])
-        .show(ui, |ui| {
-            ui.label(t.mcp_bind_label);
-            ui.add(
-                egui::TextEdit::singleline(&mut state.settings.draft.service.mcp_bind)
-                    .desired_width(220.0),
-            );
-            ui.end_row();
+        egui::Grid::new("mcp_grid")
+            .num_columns(2)
+            .spacing([14.0, 8.0])
+            .show(ui, |ui| {
+                ui.label(t.mcp_bind_label);
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.settings.draft.service.mcp_bind)
+                        .desired_width(240.0),
+                );
+                ui.end_row();
 
-            ui.label(t.ipc_bind_label);
-            ui.add(
-                egui::TextEdit::singleline(&mut state.settings.draft.service.ipc_bind)
-                    .desired_width(220.0),
-            );
-            ui.end_row();
+                ui.label(t.ipc_bind_label);
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.settings.draft.service.ipc_bind)
+                        .desired_width(240.0),
+                );
+                ui.end_row();
 
-            ui.label(t.rx_cap_label);
-            ui.add(
-                egui::TextEdit::singleline(&mut state.settings.rx_cap_text).desired_width(220.0),
-            );
-            ui.end_row();
+                ui.label(t.rx_cap_label);
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.settings.rx_cap_text)
+                        .desired_width(240.0),
+                );
+                ui.end_row();
 
-            ui.label(t.tx_queue_label);
-            ui.add(
-                egui::TextEdit::singleline(&mut state.settings.tx_queue_text).desired_width(220.0),
-            );
-            ui.end_row();
+                ui.label(t.tx_queue_label);
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.settings.tx_queue_text)
+                        .desired_width(240.0),
+                );
+                ui.end_row();
 
-            ui.label(t.max_read_label);
-            ui.add(
-                egui::TextEdit::singleline(&mut state.settings.max_read_text).desired_width(220.0),
-            );
-            ui.end_row();
-        });
-
-    ui.add_space(10.0);
-    ui.separator();
-    ui.label(RichText::new(t.live_mcp_title).strong());
-    ui.label(format!("{}{endpoint}", t.endpoint_label));
-
-    let shown_tok = if state.settings.show_token {
-        live_token.clone()
-    } else if live_token.is_empty() {
-        t.none.to_string()
-    } else {
-        "••••••••••••••••••••••••".to_string()
-    };
-    ui.label(format!("{}{shown_tok}", t.token_label));
-
-    ui.horizontal(|ui| {
-        if ui
-            .button(if state.settings.show_token {
-                t.hide_token_btn
-            } else {
-                t.show_token_btn
-            })
-            .clicked()
-        {
-            state.settings.show_token = !state.settings.show_token;
-        }
-        if ui.button(t.refresh_token_btn).clicked() {
-            match bridge.refresh_mcp_token() {
-                Ok(new_tok) => {
-                    state.settings.draft.service.mcp_token = Some(new_tok.clone());
-                    state.config.service.mcp_token = Some(new_tok.clone());
-                    if let Some(rt) = &mut state.runtime {
-                        rt.ipc.token = new_tok;
-                    }
-                    state.settings.show_token = true;
-                    state.settings.feedback = t.token_refreshed.to_string();
-                    state.settings.feedback_is_error = false;
-                }
-                Err(err) => {
-                    state.settings.feedback = err.to_string();
-                    state.settings.feedback_is_error = true;
-                }
-            }
-        }
-        if ui.button(t.copy_json_btn).clicked() {
-            let snippet = wt::build_mcp_client_snippet(&endpoint, &live_token);
-            ctx.copy_text(snippet);
-            state.settings.feedback = t.copied_json.to_string();
-            state.settings.feedback_is_error = false;
-        }
+                ui.label(t.max_read_label);
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.settings.max_read_text)
+                        .desired_width(240.0),
+                );
+                ui.end_row();
+            });
     });
 
-    let snippet = wt::build_mcp_client_snippet(
-        &endpoint,
-        if state.settings.show_token {
-            &live_token
+    ui.add_space(10.0);
+
+    theme::winui_card(ui, p, |ui| {
+        ui.label(
+            RichText::new(t.live_mcp_title)
+                .strong()
+                .color(p.text_primary),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(format!("{}{endpoint}", t.endpoint_label))
+                .monospace()
+                .color(p.text_secondary),
+        );
+
+        let shown_tok = if state.settings.show_token {
+            live_token.clone()
+        } else if live_token.is_empty() {
+            t.none.to_string()
         } else {
-            "<token>"
-        },
-    );
-    let box_w = ui.available_width();
-    ui.add(
-        egui::TextEdit::multiline(&mut snippet.as_str())
-            .desired_rows(7)
-            .desired_width(box_w)
-            .code_editor(),
-    );
+            "••••••••••••••••••••••••".to_string()
+        };
+        ui.label(
+            RichText::new(format!("{}{shown_tok}", t.token_label))
+                .monospace()
+                .color(p.text_secondary),
+        );
+        ui.add_space(6.0);
+
+        ui.horizontal(|ui| {
+            if ui
+                .button(if state.settings.show_token {
+                    t.hide_token_btn
+                } else {
+                    t.show_token_btn
+                })
+                .clicked()
+            {
+                state.settings.show_token = !state.settings.show_token;
+            }
+            if ui.button(t.refresh_token_btn).clicked() {
+                match bridge.refresh_mcp_token() {
+                    Ok(new_tok) => {
+                        state.settings.draft.service.mcp_token = Some(new_tok.clone());
+                        state.config.service.mcp_token = Some(new_tok.clone());
+                        if let Some(rt) = &mut state.runtime {
+                            rt.ipc.token = new_tok;
+                        }
+                        state.settings.show_token = true;
+                        state.settings.feedback = t.token_refreshed.to_string();
+                        state.settings.feedback_is_error = false;
+                    }
+                    Err(err) => {
+                        state.settings.feedback = err.to_string();
+                        state.settings.feedback_is_error = true;
+                    }
+                }
+            }
+            if theme::accent_button(ui, p, true, t.copy_json_btn).clicked() {
+                let snippet = wt::build_mcp_client_snippet(&endpoint, &live_token);
+                ctx.copy_text(snippet);
+                state.settings.feedback = t.copied_json.to_string();
+                state.settings.feedback_is_error = false;
+            }
+        });
+
+        ui.add_space(6.0);
+        let snippet = wt::build_mcp_client_snippet(
+            &endpoint,
+            if state.settings.show_token {
+                &live_token
+            } else {
+                "<token>"
+            },
+        );
+        let box_w = ui.available_width();
+        ui.add(
+            egui::TextEdit::multiline(&mut snippet.as_str())
+                .desired_rows(7)
+                .desired_width(box_w)
+                .code_editor(),
+        );
+    });
 }
 
 fn render_settings_logs_wt(
@@ -1436,139 +1691,177 @@ fn render_settings_logs_wt(
     ui: &mut egui::Ui,
     state: &mut PopupPanelsState,
     bridge: &IpcBridge,
+    p: &ThemePalette,
 ) {
     let t = i18n::tr(state.config.ui.language);
-    ui.label(RichText::new(t.ui_behavior_title).strong());
-    ui.horizontal(|ui| {
-        ui.label(t.language_label);
-        egui::ComboBox::from_id_salt("ui_lang_combo")
-            .selected_text(state.settings.draft.ui.language.label())
-            .show_ui(ui, |ui| {
-                for l in [UiLanguage::ZhCn, UiLanguage::En] {
-                    ui.selectable_value(&mut state.settings.draft.ui.language, l, l.label());
-                }
-            });
-        ui.add_space(16.0);
-        ui.label(t.theme_label);
-        egui::ComboBox::from_id_salt("ui_theme_combo")
-            .selected_text(state.settings.draft.ui.theme.label())
-            .show_ui(ui, |ui| {
-                for th in [UiTheme::WinUiDark, UiTheme::WinUiLight, UiTheme::TokyoNight] {
-                    ui.selectable_value(&mut state.settings.draft.ui.theme, th, th.label());
-                }
-            });
-    });
-    ui.checkbox(
-        &mut state.settings.draft.ui.auto_hide_on_connect,
-        t.auto_hide_connect_chk,
-    );
-    ui.checkbox(
-        &mut state.settings.draft.ui.auto_hide_on_quick_cmd,
-        t.auto_hide_quick_chk,
-    );
-    ui.checkbox(&mut state.settings.draft.ui.local_echo, t.default_echo_chk);
-
-    ui.add_space(8.0);
-    ui.separator();
-    ui.label(RichText::new(t.logging_title).strong());
-    ui.checkbox(
-        &mut state.settings.draft.service.logging_enabled,
-        t.enable_logging_chk,
-    );
-    ui.add_enabled_ui(state.settings.draft.service.logging_enabled, |ui| {
-        let lang = state.config.ui.language;
+    theme::winui_card(ui, p, |ui| {
+        ui.label(
+            RichText::new(t.ui_behavior_title)
+                .strong()
+                .color(p.text_primary),
+        );
+        ui.add_space(4.0);
+        let prev_theme = state.settings.draft.ui.theme;
         ui.horizontal(|ui| {
-            ui.label(t.log_format_label);
-            egui::ComboBox::from_id_salt("log_format_combo")
-                .selected_text(state.settings.draft.service.log_format.label(lang))
+            ui.label(t.language_label);
+            egui::ComboBox::from_id_salt("ui_lang_combo")
+                .selected_text(state.settings.draft.ui.language.label())
                 .show_ui(ui, |ui| {
-                    for fmt in [LogFormat::Text, LogFormat::Binary, LogFormat::Both] {
-                        ui.selectable_value(
-                            &mut state.settings.draft.service.log_format,
-                            fmt,
-                            fmt.label(lang),
-                        );
+                    for l in [UiLanguage::ZhCn, UiLanguage::En] {
+                        ui.selectable_value(&mut state.settings.draft.ui.language, l, l.label());
+                    }
+                });
+            ui.add_space(16.0);
+            ui.label(t.theme_label);
+            egui::ComboBox::from_id_salt("ui_theme_combo")
+                .selected_text(state.settings.draft.ui.theme.label())
+                .show_ui(ui, |ui| {
+                    for th in [UiTheme::WinUiDark, UiTheme::WinUiLight, UiTheme::TokyoNight] {
+                        ui.selectable_value(&mut state.settings.draft.ui.theme, th, th.label());
                     }
                 });
         });
-        if state.settings.draft.service.log_format.includes_text() {
-            ui.checkbox(
-                &mut state.settings.draft.service.log_timestamp,
-                t.log_timestamp_chk,
-            );
-            ui.label(RichText::new(t.log_text_note).small().color(Color32::GRAY));
+        if state.settings.draft.ui.theme != prev_theme {
+            theme::apply_theme(ctx, state.settings.draft.ui.theme);
         }
-        ui.horizontal(|ui| {
-            ui.label(t.log_dir_label);
-            let dir_w = (ui.available_width() - 20.0).max(220.0);
-            ui.add(
-                egui::TextEdit::singleline(&mut state.settings.log_dir_text)
-                    .desired_width(dir_w)
-                    .hint_text(t.log_dir_hint),
-            );
-        });
-    });
-    if let Some(path) = &state.log_path {
-        ui.label(
-            RichText::new(format!("{}{path}", t.active_log_label))
-                .small()
-                .color(Color32::GRAY),
+        ui.checkbox(
+            &mut state.settings.draft.ui.auto_hide_on_connect,
+            t.auto_hide_connect_chk,
         );
-    }
+        ui.checkbox(
+            &mut state.settings.draft.ui.auto_hide_on_quick_cmd,
+            t.auto_hide_quick_chk,
+        );
+        ui.checkbox(&mut state.settings.draft.ui.local_echo, t.default_echo_chk);
+    });
 
-    ui.add_space(8.0);
-    ui.separator();
-    ui.label(RichText::new(t.wt_title).strong());
-    let wt_path = state
-        .settings
-        .wt_settings_path
-        .as_ref()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| t.wt_not_found.to_string());
-    ui.label(format!("settings.json: {wt_path}"));
-    ui.label(
-        RichText::new(t.wt_presets_hint)
-            .small()
-            .color(Color32::GRAY),
-    );
-    if ui.button(t.wt_install_btn).clicked() {
-        sync_presets_to_wt(ctx, state, bridge);
-    }
+    ui.add_space(10.0);
 
-    ui.add_space(8.0);
-    ui.separator();
-    ui.label(RichText::new(t.import_py_title).strong());
-    if let Some(py_path) = crate::config::default_python_config_path().filter(|p| p.exists()) {
-        ui.label(format!("config.toml: {}", py_path.display()));
-        if ui.button(t.import_py_btn).clicked() {
-            let mut next = state.settings.draft.clone();
-            match next.import_python_config_from(&py_path) {
-                Ok(summary) => match bridge.save_config(&next) {
-                    Ok(saved) => {
-                        state.config = saved.clone();
-                        state.settings = SettingsState::from_config(&saved);
-                        state.settings.tab = SettingsTab::LogsAndTerminal;
-                        theme::apply_theme(ctx, saved.ui.theme);
-                        state.settings.feedback = format!(
-                            "Imported {} profile(s), {} quick command(s)",
-                            summary.profiles_imported, summary.quick_cmds_imported
-                        );
-                        state.settings.feedback_is_error = false;
-                    }
+    theme::winui_card(ui, p, |ui| {
+        ui.label(
+            RichText::new(t.logging_title)
+                .strong()
+                .color(p.text_primary),
+        );
+        ui.add_space(4.0);
+        ui.checkbox(
+            &mut state.settings.draft.service.logging_enabled,
+            t.enable_logging_chk,
+        );
+        ui.add_enabled_ui(state.settings.draft.service.logging_enabled, |ui| {
+            let lang = state.config.ui.language;
+            ui.horizontal(|ui| {
+                ui.label(t.log_format_label);
+                egui::ComboBox::from_id_salt("log_format_combo")
+                    .selected_text(state.settings.draft.service.log_format.label(lang))
+                    .show_ui(ui, |ui| {
+                        for fmt in [LogFormat::Text, LogFormat::Binary, LogFormat::Both] {
+                            ui.selectable_value(
+                                &mut state.settings.draft.service.log_format,
+                                fmt,
+                                fmt.label(lang),
+                            );
+                        }
+                    });
+            });
+            if state.settings.draft.service.log_format.includes_text() {
+                ui.checkbox(
+                    &mut state.settings.draft.service.log_timestamp,
+                    t.log_timestamp_chk,
+                );
+                ui.label(
+                    RichText::new(t.log_text_note)
+                        .small()
+                        .color(p.text_secondary),
+                );
+            }
+            ui.horizontal(|ui| {
+                ui.label(t.log_dir_label);
+                let dir_w = (ui.available_width() - 20.0).max(220.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.settings.log_dir_text)
+                        .desired_width(dir_w)
+                        .hint_text(t.log_dir_hint),
+                );
+            });
+        });
+        if let Some(path) = &state.log_path {
+            ui.label(
+                RichText::new(format!("{}{path}", t.active_log_label))
+                    .small()
+                    .color(p.text_secondary),
+            );
+        }
+    });
+
+    ui.add_space(10.0);
+
+    theme::winui_card(ui, p, |ui| {
+        ui.label(RichText::new(t.wt_title).strong().color(p.text_primary));
+        ui.add_space(4.0);
+        let wt_path = state
+            .settings
+            .wt_settings_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| t.wt_not_found.to_string());
+        ui.label(RichText::new(format!("settings.json: {wt_path}")).color(p.text_secondary));
+        ui.label(
+            RichText::new(t.wt_presets_hint)
+                .small()
+                .color(p.text_secondary),
+        );
+        ui.add_space(4.0);
+        if ui.button(t.wt_install_btn).clicked() {
+            sync_presets_to_wt(ctx, state, bridge);
+        }
+    });
+
+    ui.add_space(10.0);
+
+    theme::winui_card(ui, p, |ui| {
+        ui.label(
+            RichText::new(t.import_py_title)
+                .strong()
+                .color(p.text_primary),
+        );
+        ui.add_space(4.0);
+        if let Some(py_path) = crate::config::default_python_config_path().filter(|p| p.exists()) {
+            ui.label(
+                RichText::new(format!("config.toml: {}", py_path.display()))
+                    .color(p.text_secondary),
+            );
+            ui.add_space(4.0);
+            if ui.button(t.import_py_btn).clicked() {
+                let mut next = state.settings.draft.clone();
+                match next.import_python_config_from(&py_path) {
+                    Ok(summary) => match bridge.save_config(&next) {
+                        Ok(saved) => {
+                            state.config = saved.clone();
+                            state.settings = SettingsState::from_config(&saved);
+                            state.settings.tab = SettingsTab::LogsAndTerminal;
+                            theme::apply_theme(ctx, saved.ui.theme);
+                            state.settings.feedback = format!(
+                                "Imported {} profile(s), {} quick command(s)",
+                                summary.profiles_imported, summary.quick_cmds_imported
+                            );
+                            state.settings.feedback_is_error = false;
+                        }
+                        Err(err) => {
+                            state.settings.feedback = err.to_string();
+                            state.settings.feedback_is_error = true;
+                        }
+                    },
                     Err(err) => {
                         state.settings.feedback = err.to_string();
                         state.settings.feedback_is_error = true;
                     }
-                },
-                Err(err) => {
-                    state.settings.feedback = err.to_string();
-                    state.settings.feedback_is_error = true;
                 }
             }
+        } else {
+            ui.label(RichText::new(t.import_py_not_found).color(p.text_secondary));
         }
-    } else {
-        ui.label(RichText::new(t.import_py_not_found).color(Color32::GRAY));
-    }
+    });
 }
 
 fn save_settings_draft(
