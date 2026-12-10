@@ -38,6 +38,7 @@ impl Drop for RawModeGuard {
 
 struct UiChildGuard {
     child: Option<Child>,
+    _job: Option<win32::ChildJobGuard>,
     endpoint: IpcEndpoint,
     session: String,
 }
@@ -46,6 +47,7 @@ impl UiChildGuard {
     fn new(endpoint: IpcEndpoint, session: String) -> Self {
         Self {
             child: None,
+            _job: None,
             endpoint,
             session,
         }
@@ -66,8 +68,10 @@ impl UiChildGuard {
             return true;
         }
         win32::allow_set_foreground();
+        self._job = None;
         self.child = spawn_ui_process(&self.endpoint, &self.session, panel, terminal_hwnd);
         if let Some(child) = &self.child {
+            self._job = win32::ChildJobGuard::attach(child);
             win32::allow_set_foreground_pid(child.id());
         }
         false
@@ -114,6 +118,8 @@ pub async fn run_bridge(
     session: String,
     initial_profile: Option<SerialProfile>,
 ) -> Result<()> {
+    win32::install_console_ctrl_handler();
+    let had_console = win32::has_live_console();
     let _raw_guard = RawModeGuard::enter()?;
     let mut ui_child = UiChildGuard::new(ipc_endpoint, session.clone());
 
@@ -195,7 +201,7 @@ pub async fn run_bridge(
     let (key_tx, mut key_rx) = mpsc::channel::<crossterm::event::KeyEvent>(128);
     let key_stop = stop.clone();
     let mut key_task = tokio::task::spawn_blocking(move || loop {
-        if key_stop.load(Ordering::Acquire) {
+        if key_stop.load(Ordering::Acquire) || win32::is_console_close_requested() {
             break;
         }
         match event::poll(Duration::from_millis(25)) {
@@ -212,11 +218,19 @@ pub async fn run_bridge(
     });
 
     let mut notified_unconnected = false;
+    let mut liveness_tick = tokio::time::interval(Duration::from_millis(250));
 
     loop {
         tokio::select! {
             _ = &mut key_task => break,
             _ = &mut output_task => break,
+            _ = liveness_tick.tick() => {
+                if win32::is_console_close_requested()
+                    || (had_console && !win32::has_live_console())
+                {
+                    break;
+                }
+            }
             ev = daemon_events.recv() => {
                 match ev {
                     Ok(DaemonEvent::SessionConnected {

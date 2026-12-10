@@ -248,6 +248,16 @@ impl Daemon {
         }
 
         let cfg = self.config_snapshot().await;
+        if cfg.service.auto_release_port_conflict {
+            let release = crate::instance::release_port_holders(&profile.port, true).await;
+            if release.total_released() > 0 {
+                self.notify(format!(
+                    "Released {} from {} leftover/existing instance(s)",
+                    release.port,
+                    release.total_released()
+                ));
+            }
+        }
         let log_dir = cfg.effective_log_dir();
         let log_options = LogOptions {
             format: cfg.service.log_format,
@@ -288,6 +298,11 @@ impl Daemon {
         sessions.insert(id.clone(), session);
         drop(sessions);
         self.reservations.lock().await.remove(&id);
+        crate::instance::update_current_port(
+            Some(port_copy.clone()),
+            Some(profile_name_copy.clone()),
+            Some(baud_copy),
+        );
         let _ = self.events.send(DaemonEvent::SessionConnected {
             session: id,
             profile_name: profile_name_copy,
@@ -298,9 +313,25 @@ impl Daemon {
     }
 
     pub async fn disconnect(&self, session_id: &str) -> Result<()> {
-        let session = self.sessions.write().await.remove(session_id);
+        let (session, next_active) = {
+            let mut guard = self.sessions.write().await;
+            let removed = guard.remove(session_id);
+            let next = guard
+                .values()
+                .find(|s| s.state() == "connected")
+                .map(|s| s.profile().clone());
+            (removed, next)
+        };
         if let Some(session) = session {
-            session.stop();
+            session.stop_and_wait(Duration::from_millis(600)).await;
+            match next_active {
+                Some(prof) => crate::instance::update_current_port(
+                    Some(prof.port),
+                    Some(prof.name),
+                    Some(prof.baudrate),
+                ),
+                None => crate::instance::update_current_port(None, None, None),
+            }
             let _ = self.events.send(DaemonEvent::SessionDisconnected {
                 session: session_id.to_string(),
             });

@@ -1,9 +1,21 @@
 //! Platform helpers for Windows Terminal multi-monitor placement, foreground handoff,
 //! DWM WinUI window styling, and IME control.
 
+#[derive(Debug, Clone)]
+pub struct OsProcessInfo {
+    pub pid: u32,
+    pub parent_pid: u32,
+    pub exe_name: String,
+}
+
 #[cfg(target_os = "windows")]
 mod imp {
+    use super::OsProcessInfo;
+    use anyhow::{bail, Result};
     use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     type Hwnd = *mut c_void;
     type Hmonitor = *mut c_void;
@@ -21,6 +33,22 @@ mod imp {
     const SWP_NOSIZE: u32 = 0x0001;
     const SWP_SHOWWINDOW: u32 = 0x0040;
     const MONITOR_DEFAULTTONEAREST: Dword = 2;
+    const TH32CS_SNAPPROCESS: Dword = 0x0000_0002;
+    const PROCESS_TERMINATE: Dword = 0x0001;
+    const PROCESS_QUERY_LIMITED_INFORMATION: Dword = 0x1000;
+    const SYNCHRONIZE: Dword = 0x0010_0000;
+    const STILL_ACTIVE: Dword = 259;
+    const WAIT_INFINITE_2S: Dword = 2000;
+    const INVALID_HANDLE: isize = -1;
+    const STD_INPUT_HANDLE: Dword = (-10i32) as u32;
+    const CTRL_CLOSE_EVENT: Dword = 2;
+    const CTRL_LOGOFF_EVENT: Dword = 5;
+    const CTRL_SHUTDOWN_EVENT: Dword = 6;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: Dword = 0x0000_2000;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFO_CLASS: i32 = 9;
+
+    static CONSOLE_CLOSE_REQUESTED: AtomicBool = AtomicBool::new(false);
+    static CTRL_HANDLER_INSTALLED: AtomicBool = AtomicBool::new(false);
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -44,6 +72,56 @@ mod imp {
         rc_monitor: Rect,
         rc_work: Rect,
         dw_flags: Dword,
+    }
+
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: Dword,
+        cnt_usage: Dword,
+        th32_process_id: Dword,
+        th32_default_heap_id: usize,
+        th32_module_id: Dword,
+        cnt_threads: Dword,
+        th32_parent_process_id: Dword,
+        pc_pri_class_base: i32,
+        dw_flags: Dword,
+        sz_exe_file: [u16; 260],
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: Dword,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: Dword,
+        affinity: usize,
+        priority_class: Dword,
+        scheduling_class: Dword,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
     }
 
     #[link(name = "user32")]
@@ -86,6 +164,38 @@ mod imp {
         fn GetModuleHandleA(lp_module_name: *const i8) -> Hmodule;
         fn LoadLibraryA(lp_lib_file_name: *const i8) -> Hmodule;
         fn GetProcAddress(h_module: Hmodule, lp_proc_name: *const i8) -> *const c_void;
+        fn CloseHandle(h_object: Hwnd) -> Bool;
+        fn OpenProcess(
+            dw_desired_access: Dword,
+            b_inherit_handle: Bool,
+            dw_process_id: Dword,
+        ) -> Hwnd;
+        fn TerminateProcess(h_process: Hwnd, u_exit_code: u32) -> Bool;
+        fn GetExitCodeProcess(h_process: Hwnd, lp_exit_code: *mut Dword) -> Bool;
+        fn WaitForSingleObject(h_handle: Hwnd, dw_milliseconds: Dword) -> Dword;
+        fn CreateToolhelp32Snapshot(dw_flags: Dword, th32_process_id: Dword) -> Hwnd;
+        fn Process32FirstW(h_snapshot: Hwnd, lppe: *mut ProcessEntry32W) -> Bool;
+        fn Process32NextW(h_snapshot: Hwnd, lppe: *mut ProcessEntry32W) -> Bool;
+        fn QueryFullProcessImageNameW(
+            h_process: Hwnd,
+            dw_flags: Dword,
+            lp_exe_name: *mut u16,
+            lpdw_size: *mut Dword,
+        ) -> Bool;
+        fn GetStdHandle(n_std_handle: Dword) -> Hwnd;
+        fn GetConsoleMode(h_console_handle: Hwnd, lp_mode: *mut Dword) -> Bool;
+        fn SetConsoleCtrlHandler(
+            handler_routine: Option<extern "system" fn(Dword) -> Bool>,
+            add: Bool,
+        ) -> Bool;
+        fn CreateJobObjectW(lp_job_attributes: *const c_void, lp_name: *const u16) -> Hwnd;
+        fn SetInformationJobObject(
+            h_job: Hwnd,
+            job_object_info_class: i32,
+            lp_job_object_info: *const c_void,
+            cb_job_object_info_length: Dword,
+        ) -> Bool;
+        fn AssignProcessToJobObject(h_job: Hwnd, h_process: Hwnd) -> Bool;
     }
 
     #[link(name = "imm32")]
@@ -456,6 +566,219 @@ mod imp {
         }
     }
 
+    extern "system" fn console_ctrl_handler(ctrl_type: Dword) -> Bool {
+        if matches!(
+            ctrl_type,
+            CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT
+        ) {
+            CONSOLE_CLOSE_REQUESTED.store(true, Ordering::SeqCst);
+            return 1;
+        }
+        0
+    }
+
+    pub fn install_console_ctrl_handler() {
+        CONSOLE_CLOSE_REQUESTED.store(false, Ordering::SeqCst);
+        if !CTRL_HANDLER_INSTALLED.swap(true, Ordering::SeqCst) {
+            unsafe {
+                let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), 1);
+            }
+        }
+    }
+
+    pub fn is_console_close_requested() -> bool {
+        CONSOLE_CLOSE_REQUESTED.load(Ordering::Acquire)
+    }
+
+    pub fn has_live_console() -> bool {
+        unsafe {
+            let stdin_h = GetStdHandle(STD_INPUT_HANDLE);
+            if stdin_h.is_null() || stdin_h == (INVALID_HANDLE as Hwnd) {
+                return false;
+            }
+            let mut mode: Dword = 0;
+            GetConsoleMode(stdin_h, &mut mode) != 0
+        }
+    }
+
+    pub fn current_parent_pid() -> u32 {
+        let me = std::process::id();
+        snapshot_processes()
+            .into_iter()
+            .find(|p| p.pid == me)
+            .map(|p| p.parent_pid)
+            .unwrap_or(0)
+    }
+
+    fn snapshot_processes() -> Vec<OsProcessInfo> {
+        let mut out = Vec::new();
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap.is_null() || snap == (INVALID_HANDLE as Hwnd) {
+                return out;
+            }
+            let mut entry = ProcessEntry32W {
+                dw_size: std::mem::size_of::<ProcessEntry32W>() as Dword,
+                cnt_usage: 0,
+                th32_process_id: 0,
+                th32_default_heap_id: 0,
+                th32_module_id: 0,
+                cnt_threads: 0,
+                th32_parent_process_id: 0,
+                pc_pri_class_base: 0,
+                dw_flags: 0,
+                sz_exe_file: [0; 260],
+            };
+            if Process32FirstW(snap, &mut entry) != 0 {
+                loop {
+                    let end = entry
+                        .sz_exe_file
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.sz_exe_file.len());
+                    let exe_name = String::from_utf16_lossy(&entry.sz_exe_file[..end]);
+                    out.push(OsProcessInfo {
+                        pid: entry.th32_process_id,
+                        parent_pid: entry.th32_parent_process_id,
+                        exe_name,
+                    });
+                    if Process32NextW(snap, &mut entry) == 0 {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snap);
+        }
+        out
+    }
+
+    pub fn discover_zero_serial_processes() -> Vec<OsProcessInfo> {
+        snapshot_processes()
+            .into_iter()
+            .filter(|p| p.exe_name.to_ascii_lowercase().starts_with("zero-serial"))
+            .collect()
+    }
+
+    pub fn is_pid_alive(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return false;
+            }
+            let mut code: Dword = 0;
+            let ok = GetExitCodeProcess(h, &mut code) != 0 && code == STILL_ACTIVE;
+            let _ = CloseHandle(h);
+            ok
+        }
+    }
+
+    pub fn process_image_path(pid: u32) -> Option<String> {
+        if pid == 0 {
+            return None;
+        }
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return None;
+            }
+            let mut buf = [0u16; 512];
+            let mut size = buf.len() as Dword;
+            let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut size) != 0;
+            let _ = CloseHandle(h);
+            if ok && size > 0 {
+                Some(String::from_utf16_lossy(&buf[..size as usize]))
+            } else {
+                None
+            }
+        }
+    }
+
+    pub fn is_zero_serial_pid(pid: u32) -> bool {
+        if !is_pid_alive(pid) {
+            return false;
+        }
+        process_image_path(pid)
+            .map(|p| p.to_ascii_lowercase().contains("zero-serial"))
+            .unwrap_or(false)
+    }
+
+    pub fn terminate_zero_serial_pid(pid: u32) -> Result<()> {
+        if pid == std::process::id() {
+            bail!("refusing to terminate self");
+        }
+        if !is_zero_serial_pid(pid) {
+            if discover_zero_serial_processes()
+                .iter()
+                .any(|p| p.pid == pid)
+            {
+                bail!("PID {pid} cannot be opened (already terminating in kernel / waiting on serial driver IRP)");
+            }
+            return Ok(());
+        }
+        unsafe {
+            let h = OpenProcess(
+                PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+                0,
+                pid,
+            );
+            if h.is_null() {
+                bail!("cannot open zero-serial process PID {pid}");
+            }
+            let term_ok = TerminateProcess(h, 1) != 0;
+            if term_ok {
+                let _ = WaitForSingleObject(h, WAIT_INFINITE_2S);
+            }
+            let _ = CloseHandle(h);
+            if !term_ok {
+                bail!("failed to terminate PID {pid}");
+            }
+        }
+        Ok(())
+    }
+
+    pub struct ChildJobGuard {
+        handle: isize,
+    }
+
+    impl ChildJobGuard {
+        pub fn attach(child: &Child) -> Option<Self> {
+            unsafe {
+                let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if job.is_null() {
+                    return None;
+                }
+                let mut info = JobObjectExtendedLimitInformation::default();
+                info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let ok_set = SetInformationJobObject(
+                    job,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFO_CLASS,
+                    (&info as *const JobObjectExtendedLimitInformation).cast(),
+                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as Dword,
+                ) != 0;
+                if !ok_set || AssignProcessToJobObject(job, child.as_raw_handle() as Hwnd) == 0 {
+                    let _ = CloseHandle(job);
+                    return None;
+                }
+                Some(Self {
+                    handle: job as isize,
+                })
+            }
+        }
+    }
+
+    impl Drop for ChildJobGuard {
+        fn drop(&mut self) {
+            if self.handle != 0 {
+                unsafe {
+                    let _ = CloseHandle(self.handle as Hwnd);
+                }
+            }
+        }
+    }
+
     pub struct ImeDisableGuard {
         hwnd: isize,
         was_open: bool,
@@ -504,6 +827,38 @@ mod imp {
 
 #[cfg(not(target_os = "windows"))]
 mod imp {
+    use super::OsProcessInfo;
+    use anyhow::Result;
+    use std::process::Child;
+
+    pub fn install_console_ctrl_handler() {}
+    pub fn is_console_close_requested() -> bool {
+        false
+    }
+    pub fn has_live_console() -> bool {
+        true
+    }
+    pub fn current_parent_pid() -> u32 {
+        0
+    }
+    pub fn discover_zero_serial_processes() -> Vec<OsProcessInfo> {
+        Vec::new()
+    }
+    pub fn is_pid_alive(_pid: u32) -> bool {
+        false
+    }
+    pub fn is_zero_serial_pid(_pid: u32) -> bool {
+        false
+    }
+    pub fn terminate_zero_serial_pid(_pid: u32) -> Result<()> {
+        Ok(())
+    }
+    pub struct ChildJobGuard;
+    impl ChildJobGuard {
+        pub fn attach(_child: &Child) -> Option<Self> {
+            None
+        }
+    }
     pub fn current_thread_popup_hwnd() -> isize {
         0
     }
@@ -540,6 +895,9 @@ mod imp {
 
 pub use imp::{
     allow_set_foreground, allow_set_foreground_pid, apply_dwm_window_theme, capture_terminal_hwnd,
-    center_hwnd_on_target_monitor, current_thread_popup_hwnd, force_foreground_hwnd,
-    initial_logical_position, primary_screen_size, restore_focus_hwnd, ImeDisableGuard,
+    center_hwnd_on_target_monitor, current_parent_pid, current_thread_popup_hwnd,
+    discover_zero_serial_processes, force_foreground_hwnd, has_live_console,
+    initial_logical_position, install_console_ctrl_handler, is_console_close_requested,
+    is_pid_alive, is_zero_serial_pid, primary_screen_size, restore_focus_hwnd,
+    terminate_zero_serial_pid, ChildJobGuard, ImeDisableGuard,
 };

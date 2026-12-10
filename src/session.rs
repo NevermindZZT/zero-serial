@@ -22,6 +22,7 @@ pub struct Session {
     events: broadcast::Sender<Bytes>,
     tx: mpsc::Sender<TxRequest>,
     stop: watch::Sender<bool>,
+    closed_rx: tokio::sync::Mutex<mpsc::Receiver<()>>,
     state: RwLock<String>,
     rx_total: AtomicU64,
     tx_total: AtomicU64,
@@ -51,6 +52,7 @@ impl Session {
         let (reader, writer) = tokio::io::split(stream);
         let (tx, tx_receiver) = mpsc::channel(tx_queue.max(1));
         let (stop, stop_receiver) = watch::channel(false);
+        let (closed_tx, closed_rx) = mpsc::channel(1);
         let (events, _) = broadcast::channel(256);
         let log = logging::spawn(log_dir, &id, log_options)?;
         let session = Arc::new(Self {
@@ -60,6 +62,7 @@ impl Session {
             events,
             tx,
             stop,
+            closed_rx: tokio::sync::Mutex::new(closed_rx),
             state: RwLock::new("connected".to_string()),
             rx_total: AtomicU64::new(0),
             tx_total: AtomicU64::new(0),
@@ -67,8 +70,19 @@ impl Session {
             started_at: Utc::now().to_rfc3339(),
         });
 
-        spawn_reader(session.clone(), reader, stop_receiver.clone());
-        spawn_writer(session.clone(), writer, tx_receiver, stop_receiver);
+        spawn_reader(
+            session.clone(),
+            reader,
+            stop_receiver.clone(),
+            closed_tx.clone(),
+        );
+        spawn_writer(
+            session.clone(),
+            writer,
+            tx_receiver,
+            stop_receiver,
+            closed_tx,
+        );
         Ok(session)
     }
 
@@ -134,6 +148,16 @@ impl Session {
         self.set_state("disconnected");
     }
 
+    pub async fn stop_and_wait(&self, timeout_dur: std::time::Duration) {
+        self.stop();
+        let _ = tokio::time::timeout(timeout_dur, async {
+            let mut rx = self.closed_rx.lock().await;
+            let _ = rx.recv().await;
+        })
+        .await;
+        let _ = self.flush_log().await;
+    }
+
     pub fn state(&self) -> String {
         self.state
             .read()
@@ -194,8 +218,10 @@ fn spawn_reader(
     session: Arc<Session>,
     mut reader: tokio::io::ReadHalf<tokio_serial::SerialStream>,
     mut stop_receiver: watch::Receiver<bool>,
+    closed_tx: mpsc::Sender<()>,
 ) {
     tokio::spawn(async move {
+        let _closed = closed_tx;
         let mut buffer = vec![0u8; 32 * 1024];
         loop {
             let read = tokio::select! {
@@ -229,8 +255,10 @@ fn spawn_writer(
     mut writer: tokio::io::WriteHalf<tokio_serial::SerialStream>,
     mut receiver: mpsc::Receiver<TxRequest>,
     mut stop_receiver: watch::Receiver<bool>,
+    closed_tx: mpsc::Sender<()>,
 ) {
     tokio::spawn(async move {
+        let _closed = closed_tx;
         loop {
             let message = tokio::select! {
                 changed = stop_receiver.changed() => {

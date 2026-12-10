@@ -1,4 +1,5 @@
 use crate::config::Config;
+use crate::instance::InstanceInfo;
 use crate::ipc::{decode_text_or_hex, escape_newline, unescape_text};
 use crate::model::{
     FlowControlConfig, LogFormat, ParityConfig, PortInfo, QuickCommand, RuntimeInfo, SerialProfile,
@@ -148,6 +149,7 @@ pub struct PopupPanelsState {
     pub status: Option<SessionStatus>,
     pub runtime: Option<RuntimeInfo>,
     pub log_path: Option<String>,
+    pub instances: Vec<InstanceInfo>,
     pub connect: ConnectState,
     pub quick: QuickCmdsState,
     pub settings: SettingsState,
@@ -190,6 +192,7 @@ impl PopupPanelsState {
             status: snap.status,
             runtime: snap.runtime,
             log_path: snap.log_path,
+            instances: snap.instances,
             connect,
             quick: QuickCmdsState::default(),
             settings,
@@ -202,6 +205,7 @@ impl PopupPanelsState {
         self.status = snap.status;
         self.runtime = snap.runtime;
         self.log_path = snap.log_path;
+        self.instances = snap.instances;
 
         if self.connect.port.is_empty() {
             if let Some(first) = self.ports.first() {
@@ -584,6 +588,9 @@ pub fn render_connect_panel(
                                         }
                                     });
                                 if ui.button(t.refresh).clicked() {
+                                    if let Ok(insts) = bridge.list_instances() {
+                                        state.instances = insts;
+                                    }
                                     match bridge.list_ports() {
                                         Ok(ports) => {
                                             state.ports = ports;
@@ -601,6 +608,68 @@ pub fn render_connect_panel(
                                 }
                                 ui.end_row();
                             });
+
+                        let selected_port = state.connect.port.trim();
+                        if !selected_port.is_empty() {
+                            if let Some(holder) = state.instances.iter().find(|inst| {
+                                !inst.is_self
+                                    && inst
+                                        .port
+                                        .as_deref()
+                                        .is_some_and(|p| p.eq_ignore_ascii_case(selected_port))
+                            }) {
+                                let holder_pid = holder.pid;
+                                let holder_orphan = holder.orphan;
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    let holder_msg = match state.config.ui.language {
+                                        UiLanguage::ZhCn => {
+                                            if holder_orphan {
+                                                format!("⚠ {selected_port} 正被残留孤儿进程 (PID {holder_pid}) 占用")
+                                            } else {
+                                                format!("⚠ {selected_port} 正被另一个 zero-serial 实例 (PID {holder_pid}) 占用")
+                                            }
+                                        }
+                                        UiLanguage::En => {
+                                            if holder_orphan {
+                                                format!("⚠ {selected_port} is held by orphan PID {holder_pid}")
+                                            } else {
+                                                format!("⚠ {selected_port} is held by another zero-serial (PID {holder_pid})")
+                                            }
+                                        }
+                                    };
+                                    ui.label(RichText::new(holder_msg).small().color(p.warning));
+                                    if ui.button(t.release_port_btn).clicked() {
+                                        match bridge.release_port(selected_port, true) {
+                                            Ok(rep) => {
+                                                state.instances =
+                                                    bridge.list_instances().unwrap_or_default();
+                                                state.connect.status_msg =
+                                                    match state.config.ui.language {
+                                                        UiLanguage::ZhCn => format!(
+                                                            "已释放 {}（断开 {} 个 / 终止 {} 个进程）",
+                                                            rep.port,
+                                                            rep.disconnected_pids.len(),
+                                                            rep.terminated_pids.len()
+                                                        ),
+                                                        UiLanguage::En => format!(
+                                                            "Released {} (disconnected {}, terminated {})",
+                                                            rep.port,
+                                                            rep.disconnected_pids.len(),
+                                                            rep.terminated_pids.len()
+                                                        ),
+                                                    };
+                                                state.connect.status_is_error = false;
+                                            }
+                                            Err(err) => {
+                                                state.connect.status_msg = err.to_string();
+                                                state.connect.status_is_error = true;
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+                        }
                     });
 
                     ui.add_space(10.0);
@@ -1860,6 +1929,136 @@ fn render_settings_logs_wt(
             }
         } else {
             ui.label(RichText::new(t.import_py_not_found).color(p.text_secondary));
+        }
+    });
+
+    ui.add_space(10.0);
+
+    theme::winui_card(ui, p, |ui| {
+        ui.label(
+            RichText::new(t.process_guard_title)
+                .strong()
+                .color(p.text_primary),
+        );
+        ui.add_space(4.0);
+        ui.checkbox(
+            &mut state.settings.draft.service.auto_cleanup_orphans,
+            t.auto_cleanup_orphans_chk,
+        );
+        ui.checkbox(
+            &mut state.settings.draft.service.auto_release_port_conflict,
+            t.auto_release_conflict_chk,
+        );
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui.button(t.refresh).clicked() {
+                state.instances = bridge.list_instances().unwrap_or_default();
+            }
+            if ui.button(t.cleanup_orphans_btn).clicked() {
+                match bridge.cleanup_instances(None, false) {
+                    Ok(rep) => {
+                        state.instances = bridge.list_instances().unwrap_or_default();
+                        state.settings.feedback = match state.config.ui.language {
+                            UiLanguage::ZhCn => format!(
+                                "已清理 {} 个陈旧记录、{} 个孤儿进程",
+                                rep.stale_files_removed,
+                                rep.terminated_pids.len()
+                            ),
+                            UiLanguage::En => format!(
+                                "Cleaned {} stale file(s), {} orphan process(es)",
+                                rep.stale_files_removed,
+                                rep.terminated_pids.len()
+                            ),
+                        };
+                        state.settings.feedback_is_error = false;
+                    }
+                    Err(err) => {
+                        state.settings.feedback = err.to_string();
+                        state.settings.feedback_is_error = true;
+                    }
+                }
+            }
+            if ui.button(t.cleanup_all_btn).clicked() {
+                match bridge.cleanup_instances(None, true) {
+                    Ok(rep) => {
+                        state.instances = bridge.list_instances().unwrap_or_default();
+                        state.settings.feedback = match state.config.ui.language {
+                            UiLanguage::ZhCn => {
+                                format!("已结束 {} 个其他实例", rep.terminated_pids.len())
+                            }
+                            UiLanguage::En => {
+                                format!(
+                                    "Terminated {} other instance(s)",
+                                    rep.terminated_pids.len()
+                                )
+                            }
+                        };
+                        state.settings.feedback_is_error = false;
+                    }
+                    Err(err) => {
+                        state.settings.feedback = err.to_string();
+                        state.settings.feedback_is_error = true;
+                    }
+                }
+            }
+        });
+        ui.add_space(6.0);
+
+        let instances_snapshot = state.instances.clone();
+        let mut kill_pid: Option<u32> = None;
+        let mut rel_port: Option<String> = None;
+        for inst in instances_snapshot {
+            ui.horizontal(|ui| {
+                let port_desc = inst
+                    .port
+                    .as_deref()
+                    .map(|pt| format!("{pt} @ {}", inst.baudrate.unwrap_or(0)))
+                    .unwrap_or_else(|| t.disconnected.to_string());
+                ui.label(
+                    RichText::new(format!("PID {}  [{}]", inst.pid, inst.mode))
+                        .monospace()
+                        .color(p.text_primary),
+                );
+                ui.label(RichText::new(port_desc).small().color(p.text_secondary));
+                if inst.is_self {
+                    theme::pill_badge(ui, p.card_selected_bg, p.accent, t.current_instance_tag);
+                } else if inst.orphan {
+                    theme::pill_badge(ui, p.hex_badge_bg, p.hex_badge_fg, t.orphan_tag);
+                }
+                if !inst.is_self {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button(t.kill_proc_btn).clicked() {
+                            kill_pid = Some(inst.pid);
+                        }
+                        if let Some(pt) = inst.port {
+                            if ui.button(t.release_port_btn).clicked() {
+                                rel_port = Some(pt);
+                            }
+                        }
+                    });
+                }
+            });
+        }
+        if let Some(port_name) = rel_port {
+            if let Ok(rep) = bridge.release_port(&port_name, true) {
+                state.instances = bridge.list_instances().unwrap_or_default();
+                state.settings.feedback =
+                    format!("Released {} ({} pid(s))", rep.port, rep.total_released());
+                state.settings.feedback_is_error = false;
+            }
+        }
+        if let Some(pid) = kill_pid {
+            match bridge.cleanup_instances(Some(pid), false) {
+                Ok(_) => {
+                    state.instances = bridge.list_instances().unwrap_or_default();
+                    state.settings.feedback = format!("Terminated PID {pid}");
+                    state.settings.feedback_is_error = false;
+                }
+                Err(err) => {
+                    state.settings.feedback = err.to_string();
+                    state.settings.feedback_is_error = true;
+                }
+            }
         }
     });
 }

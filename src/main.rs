@@ -7,6 +7,7 @@ use uuid::Uuid;
 
 use zero_serial::config::{self, Config};
 use zero_serial::daemon::Daemon;
+use zero_serial::instance;
 use zero_serial::ipc;
 use zero_serial::mcp::McpServer;
 use zero_serial::model::{
@@ -176,6 +177,18 @@ enum Command {
         #[arg(long)]
         token: Option<String>,
     },
+    /// Inspect or clean up leftover zero-serial processes and release held serial ports
+    Cleanup {
+        /// Release only the specified serial port (e.g. COM10)
+        #[arg(long)]
+        port: Option<String>,
+        /// Terminate all running zero-serial instances cleanly
+        #[arg(long)]
+        all: bool,
+        /// Only list active instances without modifying them
+        #[arg(long)]
+        list: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -219,7 +232,9 @@ fn main() -> Result<()> {
         .enable_all()
         .build()
         .context("create tokio runtime")?;
-    rt.block_on(async_main(cli.command))
+    let res = rt.block_on(async_main(cli.command));
+    rt.shutdown_timeout(std::time::Duration::from_millis(400));
+    res
 }
 
 async fn async_main(command: Option<Command>) -> Result<()> {
@@ -407,6 +422,22 @@ async fn async_main(command: Option<Command>) -> Result<()> {
             let endpoint = resolve_endpoint(address.as_deref(), token)?;
             terminal::run(&endpoint, session).await
         }
+        Some(Command::Cleanup { port, all, list }) => {
+            if list {
+                let instances = instance::list_active_instances();
+                return print_json(&serde_json::json!({ "instances": instances }));
+            }
+            if let Some(port_name) = port {
+                let report = instance::release_port_holders(&port_name, true).await;
+                return print_json(&serde_json::to_value(report)?);
+            }
+            let report = if all {
+                instance::kill_all_other_instances()
+            } else {
+                instance::cleanup_orphans_on_startup()
+            };
+            print_json(&serde_json::to_value(report)?)
+        }
     }
 }
 
@@ -443,6 +474,12 @@ impl Default for BridgeOptions {
 async fn run_bridge(opts: BridgeOptions) -> Result<()> {
     let mut config = Config::load()?;
     config.ensure_dirs()?;
+    if config.service.auto_cleanup_orphans {
+        let report = instance::cleanup_orphans_on_startup();
+        if !report.terminated_pids.is_empty() {
+            tracing::info!(pids = ?report.terminated_pids, "cleaned orphan zero-serial processes");
+        }
+    }
 
     let initial_connect = build_initial_profile(
         &config,
@@ -519,6 +556,8 @@ async fn run_bridge(opts: BridgeOptions) -> Result<()> {
     if owns_session_file {
         write_runtime(&runtime)?;
     }
+    let _instance_guard =
+        instance::InstanceGuard::register("bridge", &opts.session, runtime_ipc.clone()).ok();
 
     let bridge_res = terminal::run_bridge(daemon, runtime_ipc, opts.session, initial_connect).await;
 
@@ -568,6 +607,12 @@ async fn serve(
 ) -> Result<()> {
     let mut config = Config::load()?;
     config.ensure_dirs()?;
+    if config.service.auto_cleanup_orphans {
+        let report = instance::cleanup_orphans_on_startup();
+        if !report.terminated_pids.is_empty() {
+            tracing::info!(pids = ?report.terminated_pids, "cleaned orphan zero-serial processes");
+        }
+    }
     if let Some(value) = ipc_bind {
         config.service.ipc_bind = value;
     }
@@ -637,7 +682,7 @@ async fn serve(
     };
     let runtime = RuntimeInfo {
         pid: std::process::id(),
-        ipc: runtime_ipc,
+        ipc: runtime_ipc.clone(),
         mcp_endpoint,
         mcp_enabled: mcp_server.is_some(),
         started_at: chrono::Utc::now().to_rfc3339(),
@@ -645,6 +690,11 @@ async fn serve(
     };
     daemon.set_runtime_info(runtime.clone()).await;
     write_runtime(&runtime)?;
+    let _instance_guard =
+        instance::InstanceGuard::register("serve", DEFAULT_SESSION, runtime_ipc).ok();
+    if let Some(sess) = daemon.list_sessions().await.into_iter().next() {
+        instance::update_current_port(sess.port, None, sess.baudrate);
+    }
     println!("zero-serial service started");
     println!("IPC: {}", runtime.ipc.address());
     if runtime.mcp_enabled {

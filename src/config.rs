@@ -31,6 +31,10 @@ pub struct ServiceConfig {
     pub log_format: LogFormat,
     #[serde(default = "default_true")]
     pub log_timestamp: bool,
+    #[serde(default = "default_true")]
+    pub auto_cleanup_orphans: bool,
+    #[serde(default = "default_true")]
+    pub auto_release_port_conflict: bool,
     #[serde(default = "default_log_dir")]
     pub log_dir: Option<PathBuf>,
 }
@@ -48,6 +52,8 @@ impl Default for ServiceConfig {
             logging_enabled: true,
             log_format: LogFormat::default(),
             log_timestamp: true,
+            auto_cleanup_orphans: true,
+            auto_release_port_conflict: true,
             log_dir: default_log_dir(),
         }
     }
@@ -297,6 +303,8 @@ impl Config {
                     logging_enabled: true,
                     log_format: LogFormat::default(),
                     log_timestamp: true,
+                    auto_cleanup_orphans: true,
+                    auto_release_port_conflict: true,
                     log_dir: legacy.log_dir.or_else(default_log_dir),
                 },
                 serial: SerialDefaults::default(),

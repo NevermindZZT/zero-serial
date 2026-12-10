@@ -44,6 +44,8 @@ pub struct IpcRequest {
     pub cursor: Option<u64>,
     #[serde(default)]
     pub max_bytes: Option<usize>,
+    #[serde(default)]
+    pub force: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -420,6 +422,30 @@ async fn dispatch(daemon: &Daemon, request: IpcRequest) -> Result<Value> {
             let session = daemon.session(&session).await?;
             Ok(json!({"path": session.log_path()}))
         }
+        "list_instances" => Ok(json!({
+            "instances": crate::instance::list_active_instances()
+        })),
+        "release_port" => {
+            let port = request
+                .name
+                .ok_or_else(|| anyhow::anyhow!("port name is required"))?;
+            let report = crate::instance::release_port_holders(&port, request.force).await;
+            Ok(serde_json::to_value(report)?)
+        }
+        "cleanup_instances" => {
+            if let Some(pid_text) = request.name.as_deref() {
+                if let Ok(pid) = pid_text.trim().parse::<u32>() {
+                    crate::instance::kill_instance_pid(pid)?;
+                    return Ok(json!({"terminated_pids": [pid]}));
+                }
+            }
+            let report = if request.force {
+                crate::instance::kill_all_other_instances()
+            } else {
+                crate::instance::cleanup_orphans_on_startup()
+            };
+            Ok(serde_json::to_value(report)?)
+        }
         _ => bail!("unknown IPC operation: {}", request.op),
     }
 }
@@ -513,33 +539,45 @@ fn response_error(id: Option<String>, error: String) -> IpcResponse {
     }
 }
 
-pub async fn request(endpoint: &IpcEndpoint, mut request: IpcRequest) -> Result<Value> {
+pub async fn request(endpoint: &IpcEndpoint, request: IpcRequest) -> Result<Value> {
+    request_with_timeout(endpoint, request, Duration::from_secs(5)).await
+}
+
+pub async fn request_with_timeout(
+    endpoint: &IpcEndpoint,
+    mut request: IpcRequest,
+    op_timeout: Duration,
+) -> Result<Value> {
     let address = endpoint.address();
-    let stream = TcpStream::connect(&address)
-        .await
-        .with_context(|| format!("connect IPC {address}"))?;
-    let (mut reader, mut writer) = stream.into_split();
-    let mut hello = request_with_defaults("hello");
-    hello.token = Some(endpoint.token.clone());
-    write_frame(&mut writer, &serde_json::to_vec(&hello)?).await?;
-    let response = read_response(&mut reader).await?;
-    if !response.ok {
-        bail!(response
-            .error
-            .unwrap_or_else(|| "IPC handshake failed".to_string()));
-    }
-    if request.id.is_none() {
-        request.id = Some(Uuid::new_v4().to_string());
-    }
-    write_frame(&mut writer, &serde_json::to_vec(&request)?).await?;
-    let response = read_response(&mut reader).await?;
-    if response.ok {
-        Ok(response.result.unwrap_or(Value::Null))
-    } else {
-        bail!(response
-            .error
-            .unwrap_or_else(|| "IPC request failed".to_string()));
-    }
+    timeout(op_timeout, async move {
+        let stream = TcpStream::connect(&address)
+            .await
+            .with_context(|| format!("connect IPC {address}"))?;
+        let (mut reader, mut writer) = stream.into_split();
+        let mut hello = request_with_defaults("hello");
+        hello.token = Some(endpoint.token.clone());
+        write_frame(&mut writer, &serde_json::to_vec(&hello)?).await?;
+        let response = read_response(&mut reader).await?;
+        if !response.ok {
+            bail!(response
+                .error
+                .unwrap_or_else(|| "IPC handshake failed".to_string()));
+        }
+        if request.id.is_none() {
+            request.id = Some(Uuid::new_v4().to_string());
+        }
+        write_frame(&mut writer, &serde_json::to_vec(&request)?).await?;
+        let response = read_response(&mut reader).await?;
+        if response.ok {
+            Ok(response.result.unwrap_or(Value::Null))
+        } else {
+            bail!(response
+                .error
+                .unwrap_or_else(|| "IPC request failed".to_string()));
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("IPC request timed out after {}ms", op_timeout.as_millis()))?
 }
 
 async fn read_response<R>(reader: &mut R) -> Result<IpcResponse>
@@ -574,6 +612,7 @@ pub fn request_with_defaults(op: &str) -> IpcRequest {
         newline: None,
         cursor: None,
         max_bytes: None,
+        force: false,
     }
 }
 

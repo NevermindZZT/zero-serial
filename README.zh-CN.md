@@ -146,6 +146,11 @@ zero-serial ui --panel settings
 # 无头后台服务模式（仅 IPC + MCP）
 zero-serial serve --port COM5 --baudrate 921600
 
+# 查看/清理残留进程或释放被占用的串口
+zero-serial cleanup --list
+zero-serial cleanup --port COM10
+zero-serial cleanup --all
+
 # 脚本化 CLI 操作
 zero-serial list-ports
 zero-serial list-sessions

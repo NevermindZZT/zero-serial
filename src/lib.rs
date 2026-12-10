@@ -1,5 +1,6 @@
 pub mod config;
 pub mod daemon;
+pub mod instance;
 pub mod ipc;
 pub mod logging;
 pub mod mcp;

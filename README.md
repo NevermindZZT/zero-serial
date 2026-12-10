@@ -147,6 +147,11 @@ zero-serial ui --panel settings
 # Run headless daemon (IPC + MCP only)
 zero-serial serve --port COM5 --baudrate 921600
 
+# Inspect or clean up leftover processes / release a held serial port
+zero-serial cleanup --list
+zero-serial cleanup --port COM10
+zero-serial cleanup --all
+
 # Scriptable CLI operations against a running service
 zero-serial list-ports
 zero-serial list-sessions

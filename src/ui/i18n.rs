@@ -107,6 +107,17 @@ pub struct Text {
     pub import_py_btn: &'static str,
     pub import_py_not_found: &'static str,
 
+    // Process & Port Guard
+    pub process_guard_title: &'static str,
+    pub auto_cleanup_orphans_chk: &'static str,
+    pub auto_release_conflict_chk: &'static str,
+    pub cleanup_orphans_btn: &'static str,
+    pub cleanup_all_btn: &'static str,
+    pub release_port_btn: &'static str,
+    pub kill_proc_btn: &'static str,
+    pub current_instance_tag: &'static str,
+    pub orphan_tag: &'static str,
+
     // Feedback
     pub saved_ok: &'static str,
     pub token_refreshed: &'static str,
@@ -212,6 +223,16 @@ const ZH_CN: Text = Text {
     import_py_btn: "从 zero-serial-term 导入预设 / 快捷指令 / MCP",
     import_py_not_found: "未检测到旧版 Python config.toml",
 
+    process_guard_title: "进程残留与串口占用管理",
+    auto_cleanup_orphans_chk: "启动时自动清理父进程已退出的残留进程",
+    auto_release_conflict_chk: "连接冲突串口时自动从其他 zero-serial 实例释放",
+    cleanup_orphans_btn: "清理残留孤儿进程",
+    cleanup_all_btn: "结束全部其他实例",
+    release_port_btn: "释放串口占用",
+    kill_proc_btn: "结束进程",
+    current_instance_tag: "当前实例",
+    orphan_tag: "孤儿残留",
+
     saved_ok: "已保存 config.toml 并立即生效",
     token_refreshed: "MCP Token 已刷新并立即生效",
     copied_json: "已复制 MCP 客户端 JSON 到剪贴板",
@@ -314,6 +335,16 @@ const EN: Text = Text {
     import_py_title: "Legacy Python Config Migration (zero-serial-term)",
     import_py_btn: "Import Profiles, Quick Commands & MCP from Python",
     import_py_not_found: "Legacy Python config.toml not found",
+
+    process_guard_title: "Process & Serial Port Guard",
+    auto_cleanup_orphans_chk: "Auto-clean orphan zero-serial processes on startup",
+    auto_release_conflict_chk: "Auto-release port held by another zero-serial instance on connect",
+    cleanup_orphans_btn: "Clean Orphans",
+    cleanup_all_btn: "Kill All Others",
+    release_port_btn: "Release Port",
+    kill_proc_btn: "Kill",
+    current_instance_tag: "This Instance",
+    orphan_tag: "Orphan",
 
     saved_ok: "Saved config.toml & applied",
     token_refreshed: "MCP token refreshed & active immediately",

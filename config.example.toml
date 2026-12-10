@@ -13,6 +13,8 @@ max_read_bytes = 65536
 logging_enabled = true
 log_format = "text"
 log_timestamp = true
+auto_cleanup_orphans = true
+auto_release_port_conflict = true
 log_dir = "logs"
 
 [serial]

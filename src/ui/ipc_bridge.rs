@@ -1,4 +1,5 @@
 use crate::config::Config;
+use crate::instance::{CleanupReport, InstanceInfo, ReleaseReport};
 use crate::ipc::{self, IpcEvent, IpcResponse};
 use crate::model::{IpcEndpoint, PortInfo, RuntimeInfo, SerialProfile, SessionStatus, UiLanguage};
 use crate::ui::i18n;
@@ -69,6 +70,7 @@ pub struct SnapshotData {
     pub status: Option<SessionStatus>,
     pub runtime: Option<RuntimeInfo>,
     pub log_path: Option<String>,
+    pub instances: Vec<InstanceInfo>,
 }
 
 pub struct IpcBridge {
@@ -140,12 +142,20 @@ impl IpcBridge {
                 .ok()
                 .and_then(|v| v.get("path").and_then(|p| p.as_str()).map(String::from));
 
+            let instances = ipc::request(&endpoint, ipc::request_with_defaults("list_instances"))
+                .await
+                .ok()
+                .and_then(|v| v.get("instances").cloned())
+                .and_then(|v| serde_json::from_value::<Vec<InstanceInfo>>(v).ok())
+                .unwrap_or_default();
+
             Ok(SnapshotData {
                 config,
                 ports,
                 status,
                 runtime,
                 log_path,
+                instances,
             })
         })
     }
@@ -218,6 +228,45 @@ impl IpcBridge {
                 .and_then(|v| v.as_str())
                 .map(String::from)
                 .ok_or_else(|| anyhow::anyhow!("missing token in response"))
+        })
+    }
+
+    pub fn list_instances(&self) -> Result<Vec<InstanceInfo>> {
+        let endpoint = self.endpoint.clone();
+        self.rt.block_on(async move {
+            let val = ipc::request(&endpoint, ipc::request_with_defaults("list_instances")).await?;
+            Ok(serde_json::from_value(
+                val.get("instances")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!([])),
+            )?)
+        })
+    }
+
+    pub fn release_port(&self, port: &str, force: bool) -> Result<ReleaseReport> {
+        let endpoint = self.endpoint.clone();
+        let port = port.to_string();
+        self.rt.block_on(async move {
+            let mut req = ipc::request_with_defaults("release_port");
+            req.name = Some(port);
+            req.force = force;
+            let val = ipc::request(&endpoint, req).await?;
+            Ok(serde_json::from_value(val)?)
+        })
+    }
+
+    pub fn cleanup_instances(
+        &self,
+        target_pid: Option<u32>,
+        force_all: bool,
+    ) -> Result<CleanupReport> {
+        let endpoint = self.endpoint.clone();
+        self.rt.block_on(async move {
+            let mut req = ipc::request_with_defaults("cleanup_instances");
+            req.name = target_pid.map(|p| p.to_string());
+            req.force = force_all;
+            let val = ipc::request(&endpoint, req).await?;
+            Ok(serde_json::from_value(val)?)
         })
     }
 }
