@@ -1,4 +1,5 @@
 use crate::daemon::{Daemon, DaemonEvent};
+use crate::highlight::{CompiledHighlighter, StreamHighlighter};
 use crate::ipc::{IpcEvent, IpcRequest, IpcResponse};
 use crate::model::{IpcEndpoint, SerialProfile};
 use crate::win32;
@@ -13,7 +14,6 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
@@ -76,6 +76,25 @@ impl UiChildGuard {
         }
         false
     }
+
+    fn poll_unexpected_exit(&mut self) -> Option<String> {
+        let child = self.child.as_mut()?;
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                self.child = None;
+                self._job = None;
+                if status.success() {
+                    None
+                } else {
+                    Some(format!(
+                        "Popup UI exited abnormally ({status}); crash log: {}",
+                        crate::config::config_dir().join("last_crash.log").display()
+                    ))
+                }
+            }
+            Ok(None) | Err(_) => None,
+        }
+    }
 }
 
 impl Drop for UiChildGuard {
@@ -112,6 +131,154 @@ fn spawn_ui_process(
     cmd.spawn().ok()
 }
 
+enum OutItem {
+    Raw(Vec<u8>),
+    SerialRx(Vec<u8>),
+    SetHighlighter(Option<CompiledHighlighter>),
+}
+
+/// Ensures every byte written to Windows Console `stdout` is valid UTF-8 so raw
+/// non-UTF-8 serial bytes (e.g. bootloader/binary dumps) never trigger
+/// `InvalidData` ("Windows stdio in console mode does not support writing non-UTF-8 byte sequences").
+struct ConsoleUtf8Buffer {
+    pending: [u8; 4],
+    pending_len: usize,
+    out: Vec<u8>,
+}
+
+impl ConsoleUtf8Buffer {
+    fn new() -> Self {
+        Self {
+            pending: [0; 4],
+            pending_len: 0,
+            out: Vec::with_capacity(4096),
+        }
+    }
+
+    fn has_pending_utf8(&self) -> bool {
+        self.pending_len > 0
+    }
+
+    fn len(&self) -> usize {
+        self.out.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.out.is_empty()
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        let mut rest = bytes;
+
+        while self.pending_len > 0 && !rest.is_empty() {
+            if self.pending_len < self.pending.len() {
+                self.pending[self.pending_len] = rest[0];
+                self.pending_len += 1;
+                rest = &rest[1..];
+            } else {
+                // Defensive cap: max UTF-8 scalar is 4 bytes, so pending_len==4 must resolve below.
+                self.flush_orphan();
+                break;
+            }
+            loop {
+                match std::str::from_utf8(&self.pending[..self.pending_len]) {
+                    Ok(s) => {
+                        self.out.extend_from_slice(s.as_bytes());
+                        self.pending_len = 0;
+                        break;
+                    }
+                    Err(err) => {
+                        let valid = err.valid_up_to();
+                        if valid > 0 {
+                            self.out.extend_from_slice(&self.pending[..valid]);
+                        }
+                        if let Some(bad_len) = err.error_len() {
+                            self.out.extend_from_slice("\u{FFFD}".as_bytes());
+                            let consumed = (valid + bad_len).min(self.pending_len);
+                            self.pending.copy_within(consumed..self.pending_len, 0);
+                            self.pending_len -= consumed;
+                            if self.pending_len == 0 {
+                                break;
+                            }
+                        } else {
+                            if valid > 0 {
+                                self.pending.copy_within(valid..self.pending_len, 0);
+                                self.pending_len -= valid;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        while !rest.is_empty() {
+            match std::str::from_utf8(rest) {
+                Ok(s) => {
+                    self.out.extend_from_slice(s.as_bytes());
+                    break;
+                }
+                Err(err) => {
+                    let valid = err.valid_up_to();
+                    if valid > 0 {
+                        self.out.extend_from_slice(&rest[..valid]);
+                    }
+                    if let Some(bad_len) = err.error_len() {
+                        self.out.extend_from_slice("\u{FFFD}".as_bytes());
+                        rest = &rest[valid + bad_len..];
+                    } else {
+                        let rem = &rest[valid..];
+                        let take = rem.len().min(4);
+                        self.pending[..take].copy_from_slice(&rem[..take]);
+                        self.pending_len = take;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn flush_orphan(&mut self) {
+        while self.pending_len > 0 {
+            match std::str::from_utf8(&self.pending[..self.pending_len]) {
+                Ok(s) => {
+                    self.out.extend_from_slice(s.as_bytes());
+                    self.pending_len = 0;
+                }
+                Err(err) => {
+                    let valid = err.valid_up_to();
+                    if valid > 0 {
+                        self.out.extend_from_slice(&self.pending[..valid]);
+                    }
+                    self.out.extend_from_slice("\u{FFFD}".as_bytes());
+                    let bad = err.error_len().unwrap_or(self.pending_len - valid).max(1);
+                    let consumed = (valid + bad).min(self.pending_len);
+                    self.pending.copy_within(consumed..self.pending_len, 0);
+                    self.pending_len -= consumed;
+                }
+            }
+        }
+    }
+
+    async fn flush_to(&mut self, stdout: &mut tokio::io::Stdout) -> Result<()> {
+        let _ = stdout;
+        if self.out.is_empty() {
+            return Ok(());
+        }
+        let chunk = std::mem::take(&mut self.out);
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            use std::io::Write as _;
+            let mut handle = std::io::stdout().lock();
+            handle.write_all(&chunk).context("write stdout")?;
+            handle.flush().context("flush stdout")?;
+            Ok(())
+        })
+        .await
+        .context("stdout writer task panicked")??;
+        Ok(())
+    }
+}
+
 pub async fn run_bridge(
     daemon: Daemon,
     ipc_endpoint: IpcEndpoint,
@@ -123,45 +290,86 @@ pub async fn run_bridge(
     let _raw_guard = RawModeGuard::enter()?;
     let mut ui_child = UiChildGuard::new(ipc_endpoint, session.clone());
 
-    let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(256);
+    let (out_tx, mut out_rx) = mpsc::channel::<OutItem>(256);
     let stop = Arc::new(AtomicBool::new(false));
 
     let out_stop = stop.clone();
     let mut output_task = tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
-        let mut buffer = Vec::new();
+        let mut hl_buf = Vec::new();
+        let mut console = ConsoleUtf8Buffer::new();
+        let mut idle_utf8_ticks = 0u8;
+        let mut highlighter = StreamHighlighter::new(None);
         let mut ticker = tokio::time::interval(Duration::from_millis(10));
         loop {
             tokio::select! {
-                data = out_rx.recv() => {
-                    let Some(data) = data else {
+                item = out_rx.recv() => {
+                    let Some(item) = item else {
                         out_stop.store(true, Ordering::Release);
                         break;
                     };
-                    buffer.extend_from_slice(&data);
-                    if buffer.len() >= 16 * 1024 {
-                        if stdout.write_all(&buffer).await.is_err() || stdout.flush().await.is_err() {
-                            out_stop.store(true, Ordering::Release);
-                            break;
+                    match item {
+                        OutItem::Raw(data) => {
+                            highlighter.flush_all(&mut hl_buf);
+                            if !hl_buf.is_empty() {
+                                console.push(&hl_buf);
+                                hl_buf.clear();
+                            }
+                            console.push(&data);
                         }
-                        buffer.clear();
+                        OutItem::SerialRx(data) => {
+                            highlighter.feed(&data, &mut hl_buf);
+                            if !hl_buf.is_empty() {
+                                console.push(&hl_buf);
+                                hl_buf.clear();
+                            }
+                        }
+                        OutItem::SetHighlighter(compiled) => {
+                            highlighter.set_compiled(compiled, &mut hl_buf);
+                            if !hl_buf.is_empty() {
+                                console.push(&hl_buf);
+                                hl_buf.clear();
+                            }
+                        }
+                    }
+                    idle_utf8_ticks = 0;
+                    if console.len() >= 16 * 1024 {
+                        if let Err(err) = console.flush_to(&mut stdout).await {
+                            out_stop.store(true, Ordering::Release);
+                            return Err(err);
+                        }
                     }
                 }
                 _ = ticker.tick() => {
-                    if !buffer.is_empty() {
-                        if stdout.write_all(&buffer).await.is_err() || stdout.flush().await.is_err() {
-                            out_stop.store(true, Ordering::Release);
-                            break;
+                    highlighter.flush_idle(&mut hl_buf);
+                    if !hl_buf.is_empty() {
+                        console.push(&hl_buf);
+                        hl_buf.clear();
+                        idle_utf8_ticks = 0;
+                    } else if console.has_pending_utf8() {
+                        idle_utf8_ticks = idle_utf8_ticks.saturating_add(1);
+                        if idle_utf8_ticks >= 4 {
+                            console.flush_orphan();
+                            idle_utf8_ticks = 0;
                         }
-                        buffer.clear();
+                    }
+                    if !console.is_empty() {
+                        if let Err(err) = console.flush_to(&mut stdout).await {
+                            out_stop.store(true, Ordering::Release);
+                            return Err(err);
+                        }
                     }
                 }
             }
         }
-        if !buffer.is_empty() {
-            let _ = stdout.write_all(&buffer).await;
-            let _ = stdout.flush().await;
+        highlighter.flush_all(&mut hl_buf);
+        if !hl_buf.is_empty() {
+            console.push(&hl_buf);
+            hl_buf.clear();
         }
+        console.flush_orphan();
+        console.flush_to(&mut stdout).await?;
+        Ok::<(), anyhow::Error>(())
     });
 
     let cfg = daemon.config_snapshot().await;
@@ -200,39 +408,98 @@ pub async fn run_bridge(
     // Spawn blocking stdin key reader
     let (key_tx, mut key_rx) = mpsc::channel::<crossterm::event::KeyEvent>(128);
     let key_stop = stop.clone();
-    let mut key_task = tokio::task::spawn_blocking(move || loop {
-        if key_stop.load(Ordering::Acquire) || win32::is_console_close_requested() {
-            break;
+    let mut key_task = tokio::task::spawn_blocking(move || -> Result<()> {
+        loop {
+            if key_stop.load(Ordering::Acquire) || win32::is_console_close_requested() {
+                break;
+            }
+            match event::poll(Duration::from_millis(25)) {
+                Ok(true) => match event::read() {
+                    Ok(Event::Key(key)) => {
+                        if key.kind == KeyEventKind::Press && key_tx.blocking_send(key).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) => return Err(anyhow::Error::from(err).context("read console event")),
+                },
+                Ok(false) => {}
+                Err(err) => return Err(anyhow::Error::from(err).context("poll console event")),
+            }
         }
-        match event::poll(Duration::from_millis(25)) {
-            Ok(true) => {
-                if let Ok(Event::Key(key)) = event::read() {
-                    if key.kind == KeyEventKind::Press && key_tx.blocking_send(key).is_err() {
-                        break;
+        Ok(())
+    });
+
+    let (tx_in_tx, mut tx_in_rx) = mpsc::channel::<Vec<u8>>(256);
+    let tx_daemon = daemon.clone();
+    let tx_session = session.clone();
+    let tx_out = out_tx.clone();
+    let tx_stop = stop.clone();
+    let tx_task = tokio::spawn(async move {
+        let mut notified_unconnected = false;
+        while let Some(bytes) = tx_in_rx.recv().await {
+            if tx_stop.load(Ordering::Acquire) {
+                break;
+            }
+            match tokio::time::timeout(
+                Duration::from_secs(2),
+                tx_daemon.send(&tx_session, Bytes::from(bytes)),
+            )
+            .await
+            {
+                Ok(Ok(_)) => {
+                    notified_unconnected = false;
+                }
+                Ok(Err(err)) => {
+                    if !notified_unconnected {
+                        notified_unconnected = true;
+                        notify(
+                            &tx_out,
+                            &format!("Not connected ({err}); press Ctrl+O to connect"),
+                        )
+                        .await;
                     }
                 }
+                Err(_) => {
+                    notify(
+                        &tx_out,
+                        "Serial TX timed out (port stalled); Ctrl+O / Ctrl+\\ remain active",
+                    )
+                    .await;
+                }
             }
-            Ok(false) => {}
-            Err(_) => break,
         }
     });
 
-    let mut notified_unconnected = false;
     let mut liveness_tick = tokio::time::interval(Duration::from_millis(250));
     let mut key_done = false;
     let mut output_done = false;
+    let mut exit_err: Option<anyhow::Error> = None;
 
     loop {
         tokio::select! {
-            _ = &mut key_task => {
+            res = &mut key_task => {
                 key_done = true;
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => exit_err = Some(err),
+                    Err(err) => exit_err = Some(anyhow::anyhow!("terminal input task panicked: {err}")),
+                }
                 break;
             }
-            _ = &mut output_task => {
+            res = &mut output_task => {
                 output_done = true;
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => exit_err = Some(err),
+                    Err(err) => exit_err = Some(anyhow::anyhow!("terminal output task panicked: {err}")),
+                }
                 break;
             }
             _ = liveness_tick.tick() => {
+                if let Some(msg) = ui_child.poll_unexpected_exit() {
+                    notify(&out_tx, &msg).await;
+                }
                 if win32::is_console_close_requested()
                     || (had_console && !win32::has_live_console())
                 {
@@ -246,39 +513,66 @@ pub async fn run_bridge(
                         profile_name,
                         port,
                         baudrate,
+                        highlight_preset,
                     }) if ev_sess == session => {
                         if let Some(task) = rx_forwarder.take() {
                             task.abort();
                         }
+                        let compiled = daemon.resolve_session_highlighter(&session).await;
+                        let _ = out_tx.send(OutItem::SetHighlighter(compiled)).await;
                         if let Ok((_sess, rx)) = daemon.subscribe(&session).await {
                             rx_forwarder = Some(spawn_rx_forwarder(rx, out_tx.clone()));
                         }
-                        notified_unconnected = false;
                         let title = if matches!(profile_name.as_str(), "" | "manual" | "cli" | "local") {
                             format!("zero-serial · {port} @ {baudrate}")
                         } else {
                             format!("{profile_name} · {port} @ {baudrate}")
                         };
                         wt::set_terminal_title(&title);
-                        notify(&out_tx, &format!("Connected {port} @ {baudrate}")).await;
+                        let hl_tag = match highlight_preset.as_deref() {
+                            Some(name) => format!(" [Highlight: {name}]"),
+                            None => String::new(),
+                        };
+                        notify(&out_tx, &format!("Connected {port} @ {baudrate}{hl_tag}")).await;
                     }
                     Ok(DaemonEvent::SessionDisconnected { session: ev_sess }) if ev_sess == session => {
                         if let Some(task) = rx_forwarder.take() {
                             task.abort();
                         }
+                        let _ = out_tx.send(OutItem::SetHighlighter(None)).await;
                         wt::set_terminal_title("zero-serial · Disconnected");
                         notify(&out_tx, "Disconnected").await;
+                    }
+                    Ok(DaemonEvent::ConfigUpdated) => {
+                        let compiled = daemon.resolve_session_highlighter(&session).await;
+                        let _ = out_tx.send(OutItem::SetHighlighter(compiled)).await;
                     }
                     Ok(DaemonEvent::Notice { text }) => {
                         notify(&out_tx, &text).await;
                     }
                     Ok(_) => {}
                     Err(broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(broadcast::error::RecvError::Closed) => break,
+                    Err(broadcast::error::RecvError::Closed) => {
+                        exit_err = Some(anyhow::anyhow!("daemon event channel closed unexpectedly"));
+                        break;
+                    }
                 }
             }
             key = key_rx.recv() => {
-                let Some(key) = key else { break };
+                let Some(key) = key else {
+                    if !key_done {
+                        key_done = true;
+                        match (&mut key_task).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(err)) => exit_err = Some(err),
+                            Err(err) => {
+                                exit_err =
+                                    Some(anyhow::anyhow!("terminal input task panicked: {err}"));
+                            }
+                        }
+                    }
+                    break;
+                };
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                 match key.code {
                     KeyCode::Char('\\') if ctrl => {
@@ -349,32 +643,22 @@ pub async fn run_bridge(
                     continue;
                 };
                 if local_echo {
-                    let _ = out_tx.send(bytes.clone()).await;
+                    let _ = out_tx.send(OutItem::Raw(bytes.clone())).await;
                 }
-                match daemon.send(&session, Bytes::from(bytes)).await {
-                    Ok(_) => {
-                        notified_unconnected = false;
-                    }
-                    Err(err) => {
-                        if !notified_unconnected {
-                            notified_unconnected = true;
-                            notify(
-                                &out_tx,
-                                &format!("Not connected ({err}); press Ctrl+O to connect"),
-                            )
-                            .await;
-                        }
-                    }
+                if tx_in_tx.try_send(bytes).is_err() {
+                    notify(&out_tx, "Serial TX queue is full; dropping keystroke").await;
                 }
             }
         }
     }
 
     stop.store(true, Ordering::Release);
+    drop(tx_in_tx);
+    tx_task.abort();
     if let Some(task) = rx_forwarder.take() {
         task.abort();
     }
-    let _ = daemon.disconnect(&session).await;
+    let _ = tokio::time::timeout(Duration::from_millis(800), daemon.disconnect(&session)).await;
     drop(key_rx);
     if !key_done {
         let _ = tokio::time::timeout(Duration::from_millis(200), key_task).await;
@@ -383,18 +667,21 @@ pub async fn run_bridge(
     if !output_done {
         let _ = tokio::time::timeout(Duration::from_millis(200), output_task).await;
     }
-    Ok(())
+    match exit_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 fn spawn_rx_forwarder(
     mut receiver: broadcast::Receiver<Bytes>,
-    out_tx: mpsc::Sender<Vec<u8>>,
+    out_tx: mpsc::Sender<OutItem>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             match receiver.recv().await {
                 Ok(data) => {
-                    if out_tx.send(data.to_vec()).await.is_err() {
+                    if out_tx.send(OutItem::SerialRx(data.to_vec())).await.is_err() {
                         break;
                     }
                 }
@@ -402,7 +689,11 @@ fn spawn_rx_forwarder(
                     let notice = format!(
                         "\r\n[zst] terminal display lagged; {dropped} broadcast events skipped\r\n"
                     );
-                    if out_tx.send(notice.into_bytes()).await.is_err() {
+                    if out_tx
+                        .send(OutItem::Raw(notice.into_bytes()))
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -412,9 +703,9 @@ fn spawn_rx_forwarder(
     })
 }
 
-async fn notify(out_tx: &mpsc::Sender<Vec<u8>>, msg: &str) {
+async fn notify(out_tx: &mpsc::Sender<OutItem>, msg: &str) {
     let line = format!("\r\n[zst] {msg}\r\n");
-    let _ = out_tx.send(line.into_bytes()).await;
+    let _ = out_tx.send(OutItem::Raw(line.into_bytes())).await;
 }
 
 /// Attach raw terminal passthrough to an already-running `serve` daemon over IPC.
@@ -502,7 +793,8 @@ pub async fn run(endpoint: &IpcEndpoint, session: String) -> Result<()> {
     let output_stop = stop.clone();
     let mut output_task = tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
-        let mut buffer = Vec::new();
+        let mut console = ConsoleUtf8Buffer::new();
+        let mut idle_utf8_ticks = 0u8;
         let mut ticker = tokio::time::interval(Duration::from_millis(10));
         loop {
             tokio::select! {
@@ -511,38 +803,34 @@ pub async fn run(endpoint: &IpcEndpoint, session: String) -> Result<()> {
                         output_stop.store(true, Ordering::Release);
                         break;
                     };
-                    buffer.extend_from_slice(&data);
-                    if buffer.len() >= 16 * 1024 {
-                        if let Err(error) = stdout.write_all(&buffer).await {
+                    console.push(&data);
+                    idle_utf8_ticks = 0;
+                    if console.len() >= 16 * 1024 {
+                        if let Err(error) = console.flush_to(&mut stdout).await {
                             output_stop.store(true, Ordering::Release);
-                            return Err(error.into());
+                            return Err(error);
                         }
-                        if let Err(error) = stdout.flush().await {
-                            output_stop.store(true, Ordering::Release);
-                            return Err(error.into());
-                        }
-                        buffer.clear();
                     }
                 }
                 _ = ticker.tick() => {
-                    if !buffer.is_empty() {
-                        if let Err(error) = stdout.write_all(&buffer).await {
-                            output_stop.store(true, Ordering::Release);
-                            return Err(error.into());
+                    if console.has_pending_utf8() {
+                        idle_utf8_ticks = idle_utf8_ticks.saturating_add(1);
+                        if idle_utf8_ticks >= 4 {
+                            console.flush_orphan();
+                            idle_utf8_ticks = 0;
                         }
-                        if let Err(error) = stdout.flush().await {
+                    }
+                    if !console.is_empty() {
+                        if let Err(error) = console.flush_to(&mut stdout).await {
                             output_stop.store(true, Ordering::Release);
-                            return Err(error.into());
+                            return Err(error);
                         }
-                        buffer.clear();
                     }
                 }
             }
         }
-        if !buffer.is_empty() {
-            stdout.write_all(&buffer).await?;
-            stdout.flush().await?;
-        }
+        console.flush_orphan();
+        console.flush_to(&mut stdout).await?;
         Ok::<(), anyhow::Error>(())
     });
 
@@ -693,7 +981,7 @@ fn expect_ok(value: serde_json::Value, operation: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::key_to_bytes;
+    use super::{key_to_bytes, ConsoleUtf8Buffer};
     use crossterm::event::{KeyCode, KeyModifiers};
 
     #[test]
@@ -710,5 +998,27 @@ mod tests {
             key_to_bytes(KeyCode::Up, KeyModifiers::NONE),
             Some(b"\x1b[A".to_vec())
         );
+    }
+
+    #[test]
+    fn sanitizes_invalid_binary_and_preserves_split_utf8() {
+        let mut buf = ConsoleUtf8Buffer::new();
+        let zh = "中文测试".as_bytes();
+        // Split multibyte UTF-8 across chunks
+        buf.push(&zh[..2]);
+        assert!(buf.is_empty());
+        assert!(buf.has_pending_utf8());
+        buf.push(&zh[2..]);
+        assert!(!buf.has_pending_utf8());
+        assert_eq!(std::str::from_utf8(&buf.out).unwrap(), "中文测试");
+        buf.out.clear();
+
+        // Feed MTK-style binary non-UTF-8 bytes mixed with ASCII + ANSI
+        buf.push(b"ALPS\xFF\xFE\x92\x80\x1b[32mOK\x1b[0m\r\n");
+        buf.flush_orphan();
+        let text = std::str::from_utf8(&buf.out).unwrap();
+        assert!(text.starts_with("ALPS"));
+        assert!(text.contains("\u{FFFD}"));
+        assert!(text.ends_with("\x1b[32mOK\x1b[0m\r\n"));
     }
 }

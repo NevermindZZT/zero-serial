@@ -45,12 +45,34 @@ flowcontrol = "none"
 encoding = "utf-8"
 newline = "\r\n"
 note = "Embedded Linux console"
+# highlight_preset = "Default"
 
 [[quick_commands]]
 name = "dmesg-tail"
 data = "dmesg | tail -n 30"
 hex_mode = false
 newline = "\n"
-line_delay_ms = 0
 group = "Linux"
+line_delay_ms = 0
 note = "Show recent kernel messages"
+
+[[highlight_presets]]
+name = "Default"
+
+[[highlight_presets.rules]]
+pattern = '(?-u:\b)(ERROR|ERR|FATAL|PANIC|FAIL(?:ED)?)(?-u:\b)'
+is_regex = true
+case_sensitive = false
+fg_color = "#FF5C5C"
+bg_color = ""
+bold = true
+enabled = true
+
+[[highlight_presets.rules]]
+pattern = '(?-u:\b)(WARN(?:ING)?)(?-u:\b)'
+is_regex = true
+case_sensitive = false
+fg_color = "#FFC83D"
+bg_color = ""
+bold = true
+enabled = true

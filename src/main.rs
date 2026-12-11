@@ -191,7 +191,97 @@ enum Command {
     },
 }
 
-fn main() -> Result<()> {
+fn main() {
+    install_crash_handler();
+    if let Err(err) = run_cli() {
+        let _ = crossterm::terminal::disable_raw_mode();
+        let report = format_error_report(&err);
+        let crash_path = write_crash_log(&report);
+        let mut stderr = std::io::stderr().lock();
+        let _ = std::io::Write::write_all(
+            &mut stderr,
+            format!("\r\n[zero-serial ERROR] {err:#}\r\n").as_bytes(),
+        );
+        if let Some(path) = crash_path {
+            let _ = std::io::Write::write_all(
+                &mut stderr,
+                format!("Crash log: {}\r\n", path.display()).as_bytes(),
+            );
+        }
+        let _ = std::io::Write::flush(&mut stderr);
+        std::process::exit(1);
+    }
+}
+
+fn install_crash_handler() {
+    std::panic::set_hook(Box::new(|info| {
+        let _ = crossterm::terminal::disable_raw_mode();
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "non-string panic payload".to_string()
+        };
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown location".to_string());
+        let thread = std::thread::current();
+        let thread_name = thread.name().unwrap_or("unnamed");
+        let args: Vec<String> = std::env::args().collect();
+        let bt = std::backtrace::Backtrace::force_capture();
+        let report = format!(
+            "time: {}\npid: {}\nthread: {thread_name}\nargs: {args:?}\nlocation: {location}\npanic: {payload}\nbacktrace:\n{bt}\n",
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f"),
+            std::process::id(),
+        );
+        let crash_path = write_crash_log(&report);
+
+        let mut stderr = std::io::stderr().lock();
+        let _ = std::io::Write::write_all(
+            &mut stderr,
+            format!(
+                "\r\n[zero-serial PANIC] thread '{thread_name}' panicked at {location}:\r\n{payload}\r\n"
+            )
+            .as_bytes(),
+        );
+        if let Some(path) = crash_path {
+            let _ = std::io::Write::write_all(
+                &mut stderr,
+                format!("Crash log saved to: {}\r\n", path.display()).as_bytes(),
+            );
+        }
+        let _ = std::io::Write::flush(&mut stderr);
+    }));
+}
+
+fn format_error_report(err: &anyhow::Error) -> String {
+    let args: Vec<String> = std::env::args().collect();
+    format!(
+        "time: {}\npid: {}\nargs: {args:?}\nerror: {err:#}\nbacktrace:\n{}\n",
+        chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f"),
+        std::process::id(),
+        err.backtrace(),
+    )
+}
+
+fn write_crash_log(contents: &str) -> Option<std::path::PathBuf> {
+    let cfg_dir = zero_serial::config::config_dir();
+    let logs_dir = cfg_dir.join("logs");
+    let _ = std::fs::create_dir_all(&logs_dir);
+    let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
+    let crash_file = logs_dir.join(format!("crash_{ts}_pid{}.log", std::process::id()));
+    let _ = std::fs::write(&crash_file, contents);
+    let _ = std::fs::write(cfg_dir.join("last_crash.log"), contents);
+    if crash_file.exists() {
+        Some(crash_file)
+    } else {
+        None
+    }
+}
+
+fn run_cli() -> Result<()> {
     let cli = Cli::parse();
     let suppress_stdout_logs = matches!(
         cli.command,

@@ -1,4 +1,5 @@
 use crate::config::{self, Config};
+use crate::highlight::CompiledHighlighter;
 use crate::logging::LogOptions;
 use crate::model::{
     PortInfo, QuickCommand, ReadResult, RuntimeInfo, SerialProfile, SessionStatus, DEFAULT_SESSION,
@@ -29,10 +30,12 @@ pub enum DaemonEvent {
         profile_name: String,
         port: String,
         baudrate: u32,
+        highlight_preset: Option<String>,
     },
     SessionDisconnected {
         session: String,
     },
+    ConfigUpdated,
     ShowPanel {
         panel: String,
         terminal_hwnd: isize,
@@ -141,15 +144,19 @@ impl Daemon {
         let mut next = guard.clone();
         updater(&mut next)?;
         next.normalize();
+        next.validate_highlights()?;
         if let Some(path) = &self.config_path {
             next.save_to(path)?;
         }
         *guard = next.clone();
+        drop(guard);
+        let _ = self.events.send(DaemonEvent::ConfigUpdated);
         Ok(next)
     }
 
     pub async fn replace_config(&self, mut next: Config) -> Result<Config> {
         next.normalize();
+        next.validate_highlights()?;
         if let Some(path) = &self.config_path {
             next.save_to(path)?;
         }
@@ -164,6 +171,7 @@ impl Daemon {
                 self.notify("MCP token updated and active immediately");
             }
         }
+        let _ = self.events.send(DaemonEvent::ConfigUpdated);
         Ok(next)
     }
 
@@ -275,6 +283,10 @@ impl Daemon {
         let profile_name_copy = profile.name.clone();
         let port_copy = profile.port.clone();
         let baud_copy = profile.baudrate;
+        let highlight_preset_copy = match cfg.profile(&profile.name) {
+            Some(saved_prof) => saved_prof.highlight_preset,
+            None => profile.highlight_preset.clone(),
+        };
         let opened = Session::open(
             id.clone(),
             profile,
@@ -317,6 +329,7 @@ impl Daemon {
             profile_name: profile_name_copy,
             port: port_copy,
             baudrate: baud_copy,
+            highlight_preset: highlight_preset_copy,
         });
         Ok(status)
     }
@@ -432,6 +445,21 @@ impl Daemon {
 
     pub async fn status(&self, session_id: &str) -> Result<SessionStatus> {
         Ok(self.session(session_id).await?.status())
+    }
+
+    pub async fn resolve_session_highlighter(
+        &self,
+        session_id: &str,
+    ) -> Option<CompiledHighlighter> {
+        let session = self.session(session_id).await.ok()?;
+        let prof = session.profile();
+        let cfg = self.config_snapshot().await;
+        let preset_name = match cfg.profile(&prof.name) {
+            Some(saved) => saved.highlight_preset,
+            None => prof.highlight_preset.clone(),
+        };
+        let rules = cfg.resolve_highlight_rules(preset_name.as_deref())?;
+        CompiledHighlighter::compile(&rules).ok()
     }
 
     pub async fn list_sessions(&self) -> Vec<SessionStatus> {

@@ -16,6 +16,7 @@ crossterm = "0.28"
 directories = "6.0"
 eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
 hex = "0.4"
+regex-automata = "0.4"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serialport = "4.7"

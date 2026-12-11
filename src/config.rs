@@ -1,5 +1,7 @@
+use crate::highlight::{default_highlight_presets, validate_rule};
 use crate::model::{
-    FlowControlConfig, LogFormat, ParityConfig, QuickCommand, SerialProfile, UiLanguage, UiTheme,
+    FlowControlConfig, HighlightPreset, HighlightRule, LogFormat, ParityConfig, QuickCommand,
+    SerialProfile, UiLanguage, UiTheme,
 };
 use anyhow::{bail, Context, Result};
 use directories::ProjectDirs;
@@ -110,6 +112,7 @@ impl SerialDefaults {
             encoding: self.encoding.clone(),
             newline: self.newline.clone(),
             note: String::new(),
+            highlight_preset: None,
         }
     }
 }
@@ -154,6 +157,8 @@ pub struct Config {
     pub profiles: Vec<SerialProfile>,
     #[serde(default)]
     pub quick_commands: Vec<QuickCommand>,
+    #[serde(default = "default_highlight_presets")]
+    pub highlight_presets: Vec<HighlightPreset>,
 }
 
 /// Legacy v1 flat configuration format kept for automatic migration.
@@ -240,6 +245,7 @@ impl Default for Config {
             ui: UiConfig::default(),
             profiles: Vec::new(),
             quick_commands: Vec::new(),
+            highlight_presets: default_highlight_presets(),
         }
     }
 }
@@ -311,6 +317,7 @@ impl Config {
                 ui: UiConfig::default(),
                 profiles: legacy.profiles,
                 quick_commands: legacy.quick_commands,
+                highlight_presets: default_highlight_presets(),
             }
         } else {
             let mut config: Config = toml::from_str(text)?;
@@ -349,6 +356,45 @@ impl Config {
         {
             self.service.mcp_token = None;
         }
+        for profile in &mut self.profiles {
+            profile.highlight_preset = profile
+                .highlight_preset
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+        }
+        for preset in &mut self.highlight_presets {
+            preset.name = preset.name.trim().to_string();
+        }
+    }
+
+    pub fn highlight_preset(&self, name: &str) -> Option<HighlightPreset> {
+        self.highlight_presets
+            .iter()
+            .find(|p| p.name == name)
+            .cloned()
+    }
+
+    pub fn resolve_highlight_rules(&self, preset_name: Option<&str>) -> Option<Vec<HighlightRule>> {
+        let name = preset_name?.trim();
+        if name.is_empty() {
+            return None;
+        }
+        self.highlight_preset(name).map(|preset| preset.rules)
+    }
+
+    pub fn validate_highlights(&self) -> Result<()> {
+        for preset in &self.highlight_presets {
+            if preset.name.trim().is_empty() {
+                bail!("highlight preset name cannot be empty");
+            }
+            for rule in &preset.rules {
+                validate_rule(rule)
+                    .with_context(|| format!("highlight preset '{}'", preset.name))?;
+            }
+        }
+        Ok(())
     }
 
     pub fn save(&self) -> Result<()> {
@@ -570,6 +616,7 @@ impl Config {
                         .unwrap_or_else(|| "utf-8".to_string()),
                     newline: p.newline.unwrap_or_else(|| default_nl.clone()),
                     note: String::new(),
+                    highlight_preset: None,
                 };
                 self.upsert_profile(profile)?;
                 summary.profiles_imported += 1;
@@ -767,10 +814,23 @@ note = "Reset module"
         let path = dir.path().join("config.toml");
 
         let mut cfg = Config::default();
+        assert_eq!(cfg.highlight_presets.len(), 1);
+        assert_eq!(cfg.highlight_presets[0].name, "Default");
+        assert!(cfg.resolve_highlight_rules(None).is_none());
+        assert!(cfg.resolve_highlight_rules(Some("Default")).is_some());
+
         cfg.upsert_profile(SerialProfile {
             name: "board".to_string(),
             port: "COM3".to_string(),
             baudrate: 115_200,
+            ..Default::default()
+        })
+        .unwrap();
+        cfg.upsert_profile(SerialProfile {
+            name: "board_hl".to_string(),
+            port: "COM4".to_string(),
+            baudrate: 115_200,
+            highlight_preset: Some("Default".to_string()),
             ..Default::default()
         })
         .unwrap();
@@ -788,7 +848,12 @@ note = "Reset module"
 
         let loaded = Config::load_from(&path).unwrap();
         assert_eq!(loaded.version, CONFIG_VERSION);
-        assert_eq!(loaded.profiles.len(), 1);
+        assert_eq!(loaded.profiles.len(), 2);
+        assert_eq!(loaded.profiles[0].highlight_preset, None);
+        assert_eq!(
+            loaded.profiles[1].highlight_preset.as_deref(),
+            Some("Default")
+        );
         assert_eq!(loaded.quick_commands.len(), 1);
         assert_eq!(loaded.quick_commands[0].group, "AT");
         assert_eq!(loaded.quick_commands[0].line_delay_ms, 150);

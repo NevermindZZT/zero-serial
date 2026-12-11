@@ -1,9 +1,10 @@
 use crate::config::Config;
+use crate::highlight::{default_highlight_presets, parse_color_rgb, validate_rule};
 use crate::instance::InstanceInfo;
 use crate::ipc::{encode_quick_command_frames, escape_newline, unescape_text};
 use crate::model::{
-    FlowControlConfig, LogFormat, ParityConfig, PortInfo, QuickCommand, RuntimeInfo, SerialProfile,
-    SessionStatus, UiLanguage, UiTheme,
+    FlowControlConfig, HighlightPreset, HighlightRule, LogFormat, ParityConfig, PortInfo,
+    QuickCommand, RuntimeInfo, SerialProfile, SessionStatus, UiLanguage, UiTheme,
 };
 use crate::ui::i18n;
 use crate::ui::ipc_bridge::{IpcBridge, PopupPanel, SnapshotData};
@@ -26,10 +27,15 @@ pub const NEWLINE_ITEMS: &[(&str, &str)] = &[
 
 pub const LINE_DELAY_PRESETS: &[u64] = &[0, 20, 50, 100, 200, 300, 500, 1000];
 
+pub const HIGHLIGHT_COLOR_SWATCHES: &[&str] = &[
+    "#FF5C5C", "#FFC83D", "#FF9840", "#6CCB5F", "#56B6C2", "#61AFEF", "#C678DD", "#F3F3F3",
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
     Profiles,
     QuickCmds,
+    Highlights,
     McpService,
     LogsAndTerminal,
 }
@@ -43,6 +49,7 @@ pub struct ConnectState {
     pub stopbits: f32,
     pub flowcontrol: FlowControlConfig,
     pub newline_escaped: String,
+    pub highlight_preset: Option<String>,
     pub status_msg: String,
     pub status_is_error: bool,
 }
@@ -58,6 +65,7 @@ impl Default for ConnectState {
             stopbits: 1.0,
             flowcontrol: FlowControlConfig::None,
             newline_escaped: "\\r\\n".to_string(),
+            highlight_preset: None,
             status_msg: String::new(),
             status_is_error: false,
         }
@@ -95,6 +103,7 @@ pub struct SettingsState {
     pub selected_cmd_idx: usize,
     pub cmd_newline_escaped: String,
     pub cmd_line_delay_text: String,
+    pub selected_hl_preset_idx: usize,
     pub rx_cap_text: String,
     pub tx_queue_text: String,
     pub max_read_text: String,
@@ -116,6 +125,7 @@ impl SettingsState {
             selected_cmd_idx: 0,
             cmd_newline_escaped: "\\r\\n".to_string(),
             cmd_line_delay_text: "0".to_string(),
+            selected_hl_preset_idx: 0,
             rx_cap_text: cfg.service.rx_capacity.to_string(),
             tx_queue_text: cfg.service.tx_queue.to_string(),
             max_read_text: cfg.service.max_read_bytes.to_string(),
@@ -245,6 +255,7 @@ impl PopupPanelsState {
             let prev_tab = self.settings.tab;
             let prev_p = self.settings.selected_profile_idx;
             let prev_c = self.settings.selected_cmd_idx;
+            let prev_h = self.settings.selected_hl_preset_idx;
             self.settings = SettingsState::from_config(&self.config);
             self.settings.tab = prev_tab;
             if !self.settings.draft.profiles.is_empty() {
@@ -256,6 +267,10 @@ impl PopupPanelsState {
                 self.settings.selected_cmd_idx =
                     prev_c.min(self.settings.draft.quick_commands.len() - 1);
                 self.settings.sync_cmd_fields();
+            }
+            if !self.settings.draft.highlight_presets.is_empty() {
+                self.settings.selected_hl_preset_idx =
+                    prev_h.min(self.settings.draft.highlight_presets.len() - 1);
             }
         }
     }
@@ -540,7 +555,9 @@ pub fn render_connect_panel(
                                     });
                                 if let Some(name) = chosen_profile {
                                     state.connect.selected_profile = name.clone();
-                                    if let Some(prof) = state.config.profile(&name) {
+                                    if name.is_empty() {
+                                        state.connect.highlight_preset = None;
+                                    } else if let Some(prof) = state.config.profile(&name) {
                                         state.connect.port = prof.port;
                                         state.connect.baudrate = prof.baudrate.to_string();
                                         state.connect.bytesize = prof.bytesize;
@@ -549,6 +566,7 @@ pub fn render_connect_panel(
                                         state.connect.flowcontrol = prof.flowcontrol;
                                         state.connect.newline_escaped =
                                             escape_newline(&prof.newline);
+                                        state.connect.highlight_preset = prof.highlight_preset;
                                     }
                                 }
                                 ui.label("");
@@ -795,8 +813,35 @@ pub fn render_connect_panel(
                                             }
                                         }
                                     });
-                                ui.label("");
-                                ui.label("");
+                                ui.label(t.highlight_preset_label);
+                                let hl_label = state
+                                    .connect
+                                    .highlight_preset
+                                    .as_deref()
+                                    .unwrap_or(t.highlight_disabled);
+                                egui::ComboBox::from_id_salt("conn_hl")
+                                    .width(130.0)
+                                    .selected_text(hl_label)
+                                    .show_ui(ui, |ui| {
+                                        if ui
+                                            .selectable_label(
+                                                state.connect.highlight_preset.is_none(),
+                                                t.highlight_disabled,
+                                            )
+                                            .clicked()
+                                        {
+                                            state.connect.highlight_preset = None;
+                                        }
+                                        for preset in &state.config.highlight_presets {
+                                            let active =
+                                                state.connect.highlight_preset.as_deref()
+                                                    == Some(preset.name.as_str());
+                                            if ui.selectable_label(active, &preset.name).clicked() {
+                                                state.connect.highlight_preset =
+                                                    Some(preset.name.clone());
+                                            }
+                                        }
+                                    });
                                 ui.end_row();
                             });
                     });
@@ -839,6 +884,7 @@ fn build_connect_profile(c: &ConnectState, lang: UiLanguage) -> Result<SerialPro
         encoding: "utf-8".to_string(),
         newline: unescape_text(&c.newline_escaped),
         note: String::new(),
+        highlight_preset: c.highlight_preset.clone(),
     })
 }
 
@@ -1151,6 +1197,7 @@ pub fn render_settings_panel(
                 for (tab, label) in [
                     (SettingsTab::Profiles, t.tab_profiles),
                     (SettingsTab::QuickCmds, t.tab_quick_cmds),
+                    (SettingsTab::Highlights, t.tab_highlights),
                     (SettingsTab::McpService, t.tab_mcp),
                     (SettingsTab::LogsAndTerminal, t.tab_logs_wt),
                 ] {
@@ -1206,6 +1253,7 @@ pub fn render_settings_panel(
         .show(ctx, |ui| match state.settings.tab {
             SettingsTab::Profiles => render_settings_profiles(ctx, ui, state, bridge, &p),
             SettingsTab::QuickCmds => render_settings_quick_cmds(ui, state, &p),
+            SettingsTab::Highlights => render_settings_highlights(ui, state, &p),
             SettingsTab::McpService => {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
@@ -1308,6 +1356,14 @@ fn render_settings_profiles(
                                             p.card_selected_bg,
                                             p.accent,
                                             "★ Default",
+                                        );
+                                    }
+                                    if let Some(hl) = prof.highlight_preset.as_deref() {
+                                        theme::pill_badge(
+                                            ui,
+                                            p.badge_bg,
+                                            p.text_secondary,
+                                            &format!("HL: {hl}"),
                                         );
                                     }
                                 });
@@ -1470,6 +1526,35 @@ fn render_settings_profiles(
                                         {
                                             s.prof_newline_escaped = val.to_string();
                                             prof.newline = unescape_text(val);
+                                        }
+                                    }
+                                });
+                            ui.end_row();
+
+                            ui.label(t.highlight_preset_label);
+                            let hl_selected = prof
+                                .highlight_preset
+                                .as_deref()
+                                .unwrap_or(t.highlight_disabled)
+                                .to_string();
+                            egui::ComboBox::from_id_salt("prof_hl_preset")
+                                .width(field_w)
+                                .selected_text(hl_selected)
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_label(
+                                            prof.highlight_preset.is_none(),
+                                            t.highlight_disabled,
+                                        )
+                                        .clicked()
+                                    {
+                                        prof.highlight_preset = None;
+                                    }
+                                    for hp in &s.draft.highlight_presets {
+                                        let active = prof.highlight_preset.as_deref()
+                                            == Some(hp.name.as_str());
+                                        if ui.selectable_label(active, &hp.name).clicked() {
+                                            prof.highlight_preset = Some(hp.name.clone());
                                         }
                                     }
                                 });
@@ -1680,6 +1765,318 @@ fn render_settings_quick_cmds(ui: &mut egui::Ui, state: &mut PopupPanelsState, p
             }
         });
     });
+}
+
+fn render_settings_highlights(ui: &mut egui::Ui, state: &mut PopupPanelsState, p: &ThemePalette) {
+    let lang = state.config.ui.language;
+    let t = i18n::tr(lang);
+    let s = &mut state.settings;
+    if !s.draft.highlight_presets.is_empty() {
+        s.selected_hl_preset_idx = s
+            .selected_hl_preset_idx
+            .min(s.draft.highlight_presets.len() - 1);
+    } else {
+        s.selected_hl_preset_idx = 0;
+    }
+
+    ui.columns(2, |cols| {
+        cols[0].horizontal(|ui| {
+            if ui.button(t.new_btn).clicked() {
+                let name = format!("preset_{}", s.draft.highlight_presets.len() + 1);
+                s.draft.highlight_presets.push(HighlightPreset {
+                    name,
+                    rules: vec![HighlightRule::default()],
+                });
+                s.selected_hl_preset_idx = s.draft.highlight_presets.len() - 1;
+            }
+            if ui
+                .add_enabled(
+                    !s.draft.highlight_presets.is_empty(),
+                    egui::Button::new(t.delete_btn),
+                )
+                .clicked()
+            {
+                let removed = s.draft.highlight_presets.remove(s.selected_hl_preset_idx);
+                for prof in &mut s.draft.profiles {
+                    if prof.highlight_preset.as_deref() == Some(&removed.name) {
+                        prof.highlight_preset = None;
+                    }
+                }
+                if !s.draft.highlight_presets.is_empty() {
+                    s.selected_hl_preset_idx = s
+                        .selected_hl_preset_idx
+                        .min(s.draft.highlight_presets.len() - 1);
+                } else {
+                    s.selected_hl_preset_idx = 0;
+                }
+            }
+            if ui.button(t.restore_default_btn).clicked() {
+                for def in default_highlight_presets() {
+                    if let Some(idx) = s
+                        .draft
+                        .highlight_presets
+                        .iter()
+                        .position(|hp| hp.name == def.name)
+                    {
+                        s.draft.highlight_presets[idx] = def;
+                        s.selected_hl_preset_idx = idx;
+                    } else {
+                        s.draft.highlight_presets.push(def);
+                        s.selected_hl_preset_idx = s.draft.highlight_presets.len() - 1;
+                    }
+                }
+            }
+        });
+        cols[0].add_space(6.0);
+
+        let list_h = (cols[0].available_height() - 78.0).max(150.0);
+        let mut newly_selected: Option<usize> = None;
+        egui::ScrollArea::vertical()
+            .id_salt("settings_hl_list")
+            .max_height(list_h)
+            .auto_shrink([false, false])
+            .show(&mut cols[0], |ui| {
+                ui.spacing_mut().item_spacing.y = 5.0;
+                for (idx, preset) in s.draft.highlight_presets.iter().enumerate() {
+                    let enabled_count = preset.rules.iter().filter(|r| r.enabled).count();
+                    let resp = winui_interactive_row(
+                        ui,
+                        p,
+                        ("settings_hl_row", idx),
+                        idx == s.selected_hl_preset_idx,
+                        (12, 7),
+                        |ui, _inner_w| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(&preset.name).strong().color(p.text_primary),
+                                );
+                                let count_label = match lang {
+                                    UiLanguage::ZhCn => {
+                                        format!("{enabled_count}/{} 规则", preset.rules.len())
+                                    }
+                                    UiLanguage::En => {
+                                        format!("{enabled_count}/{} rules", preset.rules.len())
+                                    }
+                                };
+                                theme::pill_badge(ui, p.badge_bg, p.text_secondary, &count_label);
+                            });
+                        },
+                    );
+                    if resp.clicked() {
+                        newly_selected = Some(idx);
+                    }
+                }
+            });
+        if let Some(idx) = newly_selected {
+            s.selected_hl_preset_idx = idx;
+        }
+        cols[0].add_space(8.0);
+        cols[0].label(
+            RichText::new(t.highlight_note)
+                .small()
+                .color(p.text_secondary),
+        );
+
+        let Some(preset) = s.draft.highlight_presets.get_mut(s.selected_hl_preset_idx) else {
+            theme::winui_card(&mut cols[1], p, |ui| {
+                ui.label(RichText::new(t.empty_highlights_hint).color(p.text_secondary));
+            });
+            return;
+        };
+
+        let prev_name = preset.name.clone();
+        let mut add_rule_clicked = false;
+        theme::winui_card(&mut cols[1], p, |ui| {
+            let field_w = (ui.available_width() - 108.0).max(140.0);
+            ui.horizontal(|ui| {
+                ui.label(t.preset_name_label);
+                ui.add(theme::singleline_input(&mut preset.name, field_w));
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button(t.add_rule_btn).clicked() {
+                    add_rule_clicked = true;
+                }
+                let summary = match lang {
+                    UiLanguage::ZhCn => format!("共 {} 条规则", preset.rules.len()),
+                    UiLanguage::En => format!("{} rule(s)", preset.rules.len()),
+                };
+                ui.label(RichText::new(summary).small().color(p.text_secondary));
+            });
+        });
+
+        let new_name = preset.name.clone();
+        if add_rule_clicked {
+            preset.rules.push(HighlightRule::default());
+        }
+
+        let mut remove_idx: Option<usize> = None;
+        let mut move_op: Option<(usize, isize)> = None;
+        let rules_h = (cols[1].available_height() - 10.0).max(160.0);
+        cols[1].add_space(8.0);
+        egui::ScrollArea::vertical()
+            .id_salt("settings_hl_rules")
+            .max_height(rules_h)
+            .auto_shrink([false, false])
+            .show(&mut cols[1], |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                let total_rules = preset.rules.len();
+                for (r_idx, rule) in preset.rules.iter_mut().enumerate() {
+                    ui.push_id(("hl_rule", r_idx), |ui| {
+                        theme::winui_card(ui, p, |ui| {
+                            let valid_err = validate_rule(rule).err().map(|e| e.to_string());
+                            ui.horizontal(|ui| {
+                                ui.checkbox(&mut rule.enabled, "");
+                                render_rule_preview_chip(ui, rule, valid_err.as_deref());
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.button("×").clicked() {
+                                            remove_idx = Some(r_idx);
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                r_idx + 1 < total_rules,
+                                                egui::Button::new("↓"),
+                                            )
+                                            .clicked()
+                                        {
+                                            move_op = Some((r_idx, 1));
+                                        }
+                                        if ui
+                                            .add_enabled(r_idx > 0, egui::Button::new("↑"))
+                                            .clicked()
+                                        {
+                                            move_op = Some((r_idx, -1));
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_space(4.0);
+
+                            ui.horizontal(|ui| {
+                                ui.label(t.pattern_label);
+                                let pat_w = (ui.available_width() - 4.0).max(120.0);
+                                ui.add(theme::singleline_input(&mut rule.pattern, pat_w));
+                            });
+                            ui.add_space(4.0);
+
+                            ui.horizontal(|ui| {
+                                ui.checkbox(&mut rule.is_regex, t.is_regex_chk);
+                                ui.checkbox(&mut rule.case_sensitive, t.case_sensitive_chk);
+                                ui.checkbox(&mut rule.bold, t.bold_chk);
+                            });
+                            ui.add_space(4.0);
+
+                            ui.horizontal(|ui| {
+                                ui.label(t.fg_color_label);
+                                ui.add(theme::singleline_input(&mut rule.fg_color, 84.0));
+                                for &hex in HIGHLIGHT_COLOR_SWATCHES {
+                                    if let Ok(Some((r, g, b))) = parse_color_rgb(hex) {
+                                        let swatch_col = egui::Color32::from_rgb(r, g, b);
+                                        let selected_swatch =
+                                            rule.fg_color.trim().eq_ignore_ascii_case(hex);
+                                        let stroke = if selected_swatch {
+                                            Stroke::new(2.0_f32, p.accent_text)
+                                        } else {
+                                            Stroke::new(1.0_f32, p.control_border)
+                                        };
+                                        let (rect, resp) = ui.allocate_exact_size(
+                                            egui::vec2(18.0, 18.0),
+                                            egui::Sense::click(),
+                                        );
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            CornerRadius::same(4),
+                                            swatch_col,
+                                        );
+                                        ui.painter().rect_stroke(
+                                            rect,
+                                            CornerRadius::same(4),
+                                            stroke,
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        if resp.clicked() {
+                                            rule.fg_color = hex.to_string();
+                                        }
+                                    }
+                                }
+                            });
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label(t.bg_color_label);
+                                ui.add(
+                                    theme::singleline_input(&mut rule.bg_color, 110.0)
+                                        .hint_text("#RRGGBB"),
+                                );
+                                if !rule.bg_color.trim().is_empty() && ui.button("×").clicked() {
+                                    rule.bg_color.clear();
+                                }
+                                if let Some(err) = valid_err {
+                                    ui.label(RichText::new(err).small().color(p.error));
+                                }
+                            });
+                        });
+                    });
+                }
+            });
+
+        if let Some(idx) = remove_idx {
+            preset.rules.remove(idx);
+        } else if let Some((idx, delta)) = move_op {
+            let target = (idx as isize + delta) as usize;
+            if target < preset.rules.len() {
+                preset.rules.swap(idx, target);
+            }
+        }
+
+        if prev_name != new_name && !new_name.trim().is_empty() {
+            for prof in &mut s.draft.profiles {
+                if prof.highlight_preset.as_deref() == Some(&prev_name) {
+                    prof.highlight_preset = Some(new_name.clone());
+                }
+            }
+        }
+    });
+}
+
+fn render_rule_preview_chip(ui: &mut egui::Ui, rule: &HighlightRule, err: Option<&str>) {
+    let fg = parse_color_rgb(&rule.fg_color)
+        .ok()
+        .flatten()
+        .map(|(r, g, b)| egui::Color32::from_rgb(r, g, b))
+        .unwrap_or(egui::Color32::from_rgb(235, 235, 235));
+    let bg = parse_color_rgb(&rule.bg_color)
+        .ok()
+        .flatten()
+        .map(|(r, g, b)| egui::Color32::from_rgb(r, g, b))
+        .unwrap_or(egui::Color32::from_rgb(20, 20, 20));
+    let preview_text = if rule.pattern.is_empty() {
+        "Sample"
+    } else if rule.pattern.chars().count() > 26 {
+        "Sample Match"
+    } else {
+        rule.pattern.as_str()
+    };
+    let mut rt = RichText::new(preview_text).monospace().small().color(fg);
+    if rule.bold {
+        rt = rt.strong();
+    }
+    egui::Frame::NONE
+        .fill(bg)
+        .stroke(Stroke::new(
+            1.0_f32,
+            if err.is_some() {
+                egui::Color32::from_rgb(255, 92, 92)
+            } else {
+                egui::Color32::from_rgb(64, 64, 64)
+            },
+        ))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::symmetric(8, 3))
+        .show(ui, |ui| {
+            ui.label(rt);
+        });
 }
 
 fn render_settings_mcp(
@@ -2271,6 +2668,7 @@ fn validate_and_apply_settings(s: &mut SettingsState, lang: UiLanguage) -> Resul
     } else {
         Some(PathBuf::from(s.log_dir_text.trim()))
     };
+    s.draft.validate_highlights().map_err(|e| e.to_string())?;
     Ok(())
 }
 

@@ -154,6 +154,8 @@ pub struct SerialProfile {
     pub newline: String,
     #[serde(default)]
     pub note: String,
+    #[serde(default)]
+    pub highlight_preset: Option<String>,
 }
 
 fn default_baudrate() -> u32 {
@@ -189,8 +191,55 @@ impl Default for SerialProfile {
             encoding: default_encoding(),
             newline: default_newline(),
             note: String::new(),
+            highlight_preset: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HighlightRule {
+    pub pattern: String,
+    #[serde(default)]
+    pub is_regex: bool,
+    #[serde(default)]
+    pub case_sensitive: bool,
+    #[serde(default = "default_highlight_fg")]
+    pub fg_color: String,
+    #[serde(default)]
+    pub bg_color: String,
+    #[serde(default = "default_highlight_true")]
+    pub bold: bool,
+    #[serde(default = "default_highlight_true")]
+    pub enabled: bool,
+}
+
+fn default_highlight_fg() -> String {
+    "#FF5C5C".to_string()
+}
+
+fn default_highlight_true() -> bool {
+    true
+}
+
+impl Default for HighlightRule {
+    fn default() -> Self {
+        Self {
+            pattern: String::new(),
+            is_regex: false,
+            case_sensitive: false,
+            fg_color: default_highlight_fg(),
+            bg_color: String::new(),
+            bold: true,
+            enabled: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HighlightPreset {
+    pub name: String,
+    #[serde(default)]
+    pub rules: Vec<HighlightRule>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
