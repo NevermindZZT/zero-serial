@@ -51,5 +51,6 @@ name = "dmesg-tail"
 data = "dmesg | tail -n 30"
 hex_mode = false
 newline = "\n"
+line_delay_ms = 0
 group = "Linux"
 note = "Show recent kernel messages"

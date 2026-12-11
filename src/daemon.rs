@@ -13,6 +13,15 @@ use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, Mutex, RwLock};
 use uuid::Uuid;
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct QuickCommandExecution {
+    pub name: String,
+    pub lines: usize,
+    pub line_delay_ms: u64,
+    pub sent_bytes: usize,
+    pub started_async: bool,
+}
+
 #[derive(Debug, Clone)]
 pub enum DaemonEvent {
     SessionConnected {
@@ -360,6 +369,56 @@ impl Daemon {
 
     pub async fn send(&self, session_id: &str, data: Bytes) -> Result<usize> {
         self.session(session_id).await?.send(data).await
+    }
+
+    pub async fn execute_quick_cmd(
+        &self,
+        session_id: &str,
+        name: &str,
+        wait: bool,
+    ) -> Result<QuickCommandExecution> {
+        let config = self.config_snapshot().await;
+        let command = config
+            .quick_command(name)
+            .ok_or_else(|| anyhow::anyhow!("quick command not found: {name}"))?;
+        let frames = crate::ipc::encode_quick_command_frames(&command)?;
+        let line_count = frames.len();
+        let delay_ms = command.line_delay_ms;
+        let session = self.session(session_id).await?;
+        if session.state() != "connected" {
+            bail!("session {session_id} is not connected");
+        }
+
+        if !wait && line_count > 1 && delay_ms > 0 {
+            let cmd_name = command.name.clone();
+            let daemon = self.clone();
+            tokio::spawn(async move {
+                if let Err(err) = session
+                    .send_frames(frames, Duration::from_millis(delay_ms))
+                    .await
+                {
+                    daemon.notify(format!("Quick command '{cmd_name}' failed: {err}"));
+                }
+            });
+            return Ok(QuickCommandExecution {
+                name: command.name,
+                lines: line_count,
+                line_delay_ms: delay_ms,
+                sent_bytes: 0,
+                started_async: true,
+            });
+        }
+
+        let sent_bytes = session
+            .send_frames(frames, Duration::from_millis(delay_ms))
+            .await?;
+        Ok(QuickCommandExecution {
+            name: command.name,
+            lines: line_count,
+            line_delay_ms: delay_ms,
+            sent_bytes,
+            started_async: false,
+        })
     }
 
     pub async fn read(

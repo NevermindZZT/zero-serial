@@ -202,6 +202,8 @@ pub struct QuickCommand {
     #[serde(default)]
     pub newline: String,
     #[serde(default)]
+    pub line_delay_ms: u64,
+    #[serde(default)]
     pub group: String,
     #[serde(default)]
     pub note: String,
@@ -214,6 +216,7 @@ impl Default for QuickCommand {
             data: String::new(),
             hex_mode: false,
             newline: "\r\n".to_string(),
+            line_delay_ms: 0,
             group: String::new(),
             note: String::new(),
         }

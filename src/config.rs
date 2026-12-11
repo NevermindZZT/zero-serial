@@ -601,6 +601,7 @@ impl Config {
                 data,
                 hex_mode,
                 newline,
+                line_delay_ms: 0,
                 group: String::new(),
                 note: q.note.unwrap_or_default(),
             })?;
@@ -778,6 +779,7 @@ note = "Reset module"
             data: "AT".to_string(),
             hex_mode: false,
             newline: "\r\n".to_string(),
+            line_delay_ms: 150,
             group: "AT".to_string(),
             note: "Ping".to_string(),
         })
@@ -789,6 +791,7 @@ note = "Reset module"
         assert_eq!(loaded.profiles.len(), 1);
         assert_eq!(loaded.quick_commands.len(), 1);
         assert_eq!(loaded.quick_commands[0].group, "AT");
+        assert_eq!(loaded.quick_commands[0].line_delay_ms, 150);
     }
 
     #[test]

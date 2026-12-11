@@ -21,6 +21,7 @@ pub struct Session {
     rx: Mutex<RxStore>,
     events: broadcast::Sender<Bytes>,
     tx: mpsc::Sender<TxRequest>,
+    batch_tx_lock: tokio::sync::Mutex<()>,
     stop: watch::Sender<bool>,
     closed_rx: tokio::sync::Mutex<mpsc::Receiver<()>>,
     state: RwLock<String>,
@@ -61,6 +62,7 @@ impl Session {
             rx: Mutex::new(RxStore::new(rx_capacity.max(1))),
             events,
             tx,
+            batch_tx_lock: tokio::sync::Mutex::new(()),
             stop,
             closed_rx: tokio::sync::Mutex::new(closed_rx),
             state: RwLock::new("connected".to_string()),
@@ -96,6 +98,10 @@ impl Session {
 
     pub fn subscribe(&self) -> broadcast::Receiver<Bytes> {
         self.events.subscribe()
+    }
+
+    pub fn subscribe_stop(&self) -> watch::Receiver<bool> {
+        self.stop.subscribe()
     }
 
     pub fn current_cursor(&self) -> u64 {
@@ -141,6 +147,39 @@ impl Session {
             Ok(Err(error)) => bail!("serial TX failed: {error}"),
             Err(_) => bail!("serial TX task stopped before acknowledgement"),
         }
+    }
+
+    pub async fn send_frames(
+        &self,
+        frames: Vec<Vec<u8>>,
+        line_delay: std::time::Duration,
+    ) -> Result<usize> {
+        if frames.is_empty() {
+            return Ok(0);
+        }
+        let _guard = self.batch_tx_lock.lock().await;
+        let mut stop_rx = self.subscribe_stop();
+        let mut total = 0usize;
+        let last_idx = frames.len() - 1;
+        for (idx, frame) in frames.into_iter().enumerate() {
+            if *stop_rx.borrow() || self.state() != "connected" {
+                bail!("session {} is not connected", self.id);
+            }
+            if !frame.is_empty() {
+                total += self.send(Bytes::from(frame)).await?;
+            }
+            if idx < last_idx && !line_delay.is_zero() {
+                tokio::select! {
+                    _ = tokio::time::sleep(line_delay) => {}
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
+                            bail!("session {} disconnected during delayed send", self.id);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(total)
     }
 
     pub fn stop(&self) {

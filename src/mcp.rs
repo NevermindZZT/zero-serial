@@ -280,14 +280,10 @@ async fn call_tool(daemon: &Daemon, params: Option<Value>) -> Result<Value> {
         "run_quick_cmd" => {
             let command_name =
                 string_arg(&args, "name").ok_or_else(|| anyhow::anyhow!("name is required"))?;
-            let config = daemon.config_snapshot().await;
-            let command = config
-                .quick_command(&command_name)
-                .ok_or_else(|| anyhow::anyhow!("quick command not found: {command_name}"))?;
-            let payload =
-                decode_verbatim_or_hex(&command.data, command.hex_mode, &command.newline)?;
-            let sent = daemon.send(&session, payload.into()).await?;
-            Ok(json!({"sent_bytes": sent, "name": command_name}))
+            let exec = daemon
+                .execute_quick_cmd(&session, &command_name, true)
+                .await?;
+            Ok(serde_json::to_value(exec)?)
         }
         "log_path" => {
             let session = daemon.session(&session).await?;
@@ -542,7 +538,7 @@ fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "run_quick_cmd",
-            "Run a configured quick command",
+            "Run a configured quick command (multi-line commands send line-by-line with newline and configured line_delay_ms)",
             object_schema(&[("session", "string"), ("name", "string")], &["name"]),
         ),
         tool(

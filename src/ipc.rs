@@ -46,6 +46,8 @@ pub struct IpcRequest {
     pub max_bytes: Option<usize>,
     #[serde(default)]
     pub force: bool,
+    #[serde(default)]
+    pub wait: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -410,13 +412,10 @@ async fn dispatch(daemon: &Daemon, request: IpcRequest) -> Result<Value> {
             let name = request
                 .name
                 .ok_or_else(|| anyhow::anyhow!("command name is required"))?;
-            let config = daemon.config_snapshot().await;
-            let command = config
-                .quick_command(&name)
-                .ok_or_else(|| anyhow::anyhow!("quick command not found: {name}"))?;
-            let data = decode_verbatim_or_hex(&command.data, command.hex_mode, &command.newline)?;
-            let sent = daemon.send(&session, data.into()).await?;
-            Ok(json!({"sent_bytes": sent, "name": command.name}))
+            let exec = daemon
+                .execute_quick_cmd(&session, &name, request.wait)
+                .await?;
+            Ok(serde_json::to_value(exec)?)
         }
         "log_path" => {
             let session = daemon.session(&session).await?;
@@ -485,6 +484,44 @@ pub fn decode_verbatim_or_hex(data: &str, hex_mode: bool, newline: &str) -> Resu
     };
     bytes.extend_from_slice(unescape_text(newline).as_bytes());
     Ok(bytes)
+}
+
+/// Encodes a [`QuickCommand`] into one TX frame per line.
+///
+/// Every line (including empty lines) gets the unescaped `cmd.newline` appended.
+/// Text lines are preserved verbatim without backslash unescaping.
+pub fn encode_quick_command_frames(cmd: &QuickCommand) -> Result<Vec<Vec<u8>>> {
+    let nl = unescape_text(&cmd.newline);
+    let nl_bytes = nl.as_bytes();
+    if cmd.hex_mode {
+        if cmd.data.contains('\n') {
+            let mut frames = Vec::new();
+            for raw_line in cmd.data.split('\n') {
+                let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+                let mut frame = if line.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    decode_hex_bytes(line)?
+                };
+                frame.extend_from_slice(nl_bytes);
+                frames.push(frame);
+            }
+            return Ok(frames);
+        }
+        let mut frame = decode_hex_bytes(&cmd.data)?;
+        frame.extend_from_slice(nl_bytes);
+        return Ok(vec![frame]);
+    }
+
+    let mut frames = Vec::new();
+    for raw_line in cmd.data.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let mut frame = Vec::with_capacity(line.len() + nl_bytes.len());
+        frame.extend_from_slice(line.as_bytes());
+        frame.extend_from_slice(nl_bytes);
+        frames.push(frame);
+    }
+    Ok(frames)
 }
 
 fn decode_hex_bytes(data: &str) -> Result<Vec<u8>> {
@@ -629,17 +666,60 @@ pub fn request_with_defaults(op: &str) -> IpcRequest {
         cursor: None,
         max_bytes: None,
         force: false,
+        wait: false,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_text_or_hex, escape_newline, request_with_defaults, unescape_text};
+    use super::{
+        decode_text_or_hex, encode_quick_command_frames, escape_newline, request_with_defaults,
+        unescape_text,
+    };
+    use crate::model::QuickCommand;
 
     #[test]
     fn decodes_hex_and_appends_newline() {
         let bytes = decode_text_or_hex("01 0x02", true, "\\r\\n").unwrap();
         assert_eq!(bytes, vec![1, 2, b'\r', b'\n']);
+    }
+
+    #[test]
+    fn encodes_multiline_quick_command_with_per_line_newline_and_blank_lines() {
+        let cmd = QuickCommand {
+            name: "multi".to_string(),
+            data: "echo a\\tb\n\necho c\r\necho d".to_string(),
+            hex_mode: false,
+            newline: "\r".to_string(),
+            line_delay_ms: 100,
+            group: String::new(),
+            note: String::new(),
+        };
+        let frames = encode_quick_command_frames(&cmd).unwrap();
+        assert_eq!(
+            frames,
+            vec![
+                b"echo a\\tb\r".to_vec(),
+                b"\r".to_vec(),
+                b"echo c\r".to_vec(),
+                b"echo d\r".to_vec(),
+            ]
+        );
+    }
+
+    #[test]
+    fn encodes_multiline_hex_quick_command_per_line() {
+        let cmd = QuickCommand {
+            name: "hex_multi".to_string(),
+            data: "01 03\n\n02 04".to_string(),
+            hex_mode: true,
+            newline: "".to_string(),
+            line_delay_ms: 50,
+            group: String::new(),
+            note: String::new(),
+        };
+        let frames = encode_quick_command_frames(&cmd).unwrap();
+        assert_eq!(frames, vec![vec![0x01, 0x03], Vec::new(), vec![0x02, 0x04]]);
     }
 
     #[test]

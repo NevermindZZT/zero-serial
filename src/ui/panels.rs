@@ -1,6 +1,6 @@
 use crate::config::Config;
 use crate::instance::InstanceInfo;
-use crate::ipc::{decode_text_or_hex, escape_newline, unescape_text};
+use crate::ipc::{encode_quick_command_frames, escape_newline, unescape_text};
 use crate::model::{
     FlowControlConfig, LogFormat, ParityConfig, PortInfo, QuickCommand, RuntimeInfo, SerialProfile,
     SessionStatus, UiLanguage, UiTheme,
@@ -23,6 +23,8 @@ pub const NEWLINE_ITEMS: &[(&str, &str)] = &[
     ("\\r", "CR (\\r)"),
     ("", "None"),
 ];
+
+pub const LINE_DELAY_PRESETS: &[u64] = &[0, 20, 50, 100, 200, 300, 500, 1000];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
@@ -68,6 +70,7 @@ pub struct QuickCmdsState {
     pub selected_idx: usize,
     pub need_focus_search: bool,
     pub status_msg: String,
+    pub status_is_error: bool,
 }
 
 impl Default for QuickCmdsState {
@@ -78,6 +81,7 @@ impl Default for QuickCmdsState {
             selected_idx: 0,
             need_focus_search: true,
             status_msg: String::new(),
+            status_is_error: false,
         }
     }
 }
@@ -90,6 +94,7 @@ pub struct SettingsState {
     pub prof_newline_escaped: String,
     pub selected_cmd_idx: usize,
     pub cmd_newline_escaped: String,
+    pub cmd_line_delay_text: String,
     pub rx_cap_text: String,
     pub tx_queue_text: String,
     pub max_read_text: String,
@@ -110,6 +115,7 @@ impl SettingsState {
             prof_newline_escaped: "\\r\\n".to_string(),
             selected_cmd_idx: 0,
             cmd_newline_escaped: "\\r\\n".to_string(),
+            cmd_line_delay_text: "0".to_string(),
             rx_cap_text: cfg.service.rx_capacity.to_string(),
             tx_queue_text: cfg.service.tx_queue.to_string(),
             max_read_text: cfg.service.max_read_bytes.to_string(),
@@ -139,6 +145,7 @@ impl SettingsState {
     pub fn sync_cmd_fields(&mut self) {
         if let Some(c) = self.draft.quick_commands.get(self.selected_cmd_idx) {
             self.cmd_newline_escaped = escape_newline(&c.newline);
+            self.cmd_line_delay_text = c.line_delay_ms.to_string();
         }
     }
 }
@@ -963,11 +970,12 @@ pub fn render_quick_cmds_panel(
         .frame(theme::chrome_footer_frame(&p))
         .show(ctx, |ui| {
             if !state.quick.status_msg.is_empty() {
-                ui.label(
-                    RichText::new(&state.quick.status_msg)
-                        .small()
-                        .color(p.error),
-                );
+                let color = if state.quick.status_is_error {
+                    p.error
+                } else {
+                    p.success
+                };
+                ui.label(RichText::new(&state.quick.status_msg).small().color(color));
                 ui.add_space(4.0);
             }
             ui.horizontal(|ui| {
@@ -1037,6 +1045,22 @@ pub fn render_quick_cmds_panel(
                                     } else {
                                         theme::pill_badge(ui, p.badge_bg, p.text_secondary, "TXT");
                                     }
+                                    if cmd.line_delay_ms > 0 {
+                                        let delay_tag = match state.config.ui.language {
+                                            UiLanguage::ZhCn => {
+                                                format!("{}ms/行", cmd.line_delay_ms)
+                                            }
+                                            UiLanguage::En => {
+                                                format!("{}ms/line", cmd.line_delay_ms)
+                                            }
+                                        };
+                                        theme::pill_badge(
+                                            ui,
+                                            p.card_selected_bg,
+                                            p.accent,
+                                            &delay_tag,
+                                        );
+                                    }
                                     if !cmd.note.trim().is_empty() {
                                         ui.add(
                                             egui::Label::new(
@@ -1076,14 +1100,31 @@ pub fn render_quick_cmds_panel(
 
     if let Some(name) = run_cmd_name {
         match bridge.run_quick_cmd(&name) {
-            Ok(_) => {
-                state.quick.status_msg.clear();
+            Ok(exec) => {
                 if state.config.ui.auto_hide_on_quick_cmd {
+                    state.quick.status_msg.clear();
+                    state.quick.status_is_error = false;
                     action = PanelAction::Close;
+                } else if exec.started_async {
+                    state.quick.status_msg = match state.config.ui.language {
+                        UiLanguage::ZhCn => format!(
+                            "已发起分段发送「{}」（共 {} 行，间隔 {}ms）",
+                            exec.name, exec.lines, exec.line_delay_ms
+                        ),
+                        UiLanguage::En => format!(
+                            "Sending '{}' in background ({} lines, {}ms/line)",
+                            exec.name, exec.lines, exec.line_delay_ms
+                        ),
+                    };
+                    state.quick.status_is_error = false;
+                } else {
+                    state.quick.status_msg.clear();
+                    state.quick.status_is_error = false;
                 }
             }
             Err(err) => {
                 state.quick.status_msg = err.to_string();
+                state.quick.status_is_error = true;
             }
         }
     }
@@ -1529,6 +1570,13 @@ fn render_settings_quick_cmds(ui: &mut egui::Ui, state: &mut PopupPanelsState, p
                                 } else {
                                     theme::pill_badge(ui, p.badge_bg, p.text_secondary, "TXT");
                                 }
+                                if c.line_delay_ms > 0 {
+                                    let delay_tag = match state.config.ui.language {
+                                        UiLanguage::ZhCn => format!("{}ms/行", c.line_delay_ms),
+                                        UiLanguage::En => format!("{}ms/line", c.line_delay_ms),
+                                    };
+                                    theme::pill_badge(ui, p.card_selected_bg, p.accent, &delay_tag);
+                                }
                             });
                         },
                     );
@@ -1583,10 +1631,50 @@ fn render_settings_quick_cmds(ui: &mut egui::Ui, state: &mut PopupPanelsState, p
                             });
                         ui.end_row();
 
+                        ui.label(t.line_delay_label);
+                        let pick_w = 88.0;
+                        let gap = ui.spacing().item_spacing.x;
+                        let split_input_w = (field_w - pick_w - gap).max(90.0);
+                        ui.horizontal(|ui| {
+                            ui.add(theme::singleline_input(
+                                &mut s.cmd_line_delay_text,
+                                split_input_w,
+                            ));
+                            if let Ok(ms) = s.cmd_line_delay_text.trim().parse::<u64>() {
+                                c.line_delay_ms = ms;
+                            } else if s.cmd_line_delay_text.trim().is_empty() {
+                                c.line_delay_ms = 0;
+                            }
+                            egui::ComboBox::from_id_salt("cmd_delay_pick")
+                                .width(pick_w)
+                                .selected_text(t.presets)
+                                .show_ui(ui, |ui| {
+                                    for &ms in LINE_DELAY_PRESETS {
+                                        if ui
+                                            .selectable_label(
+                                                c.line_delay_ms == ms,
+                                                format!("{ms} ms"),
+                                            )
+                                            .clicked()
+                                        {
+                                            c.line_delay_ms = ms;
+                                            s.cmd_line_delay_text = ms.to_string();
+                                        }
+                                    }
+                                });
+                        });
+                        ui.end_row();
+
                         ui.label(t.note_label);
                         ui.add(theme::singleline_input(&mut c.note, field_w));
                         ui.end_row();
                     });
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(t.line_delay_hint)
+                        .small()
+                        .color(p.text_secondary),
+                );
             } else {
                 ui.label(RichText::new(t.empty_cmds_edit_hint).color(p.text_secondary));
             }
@@ -2139,6 +2227,20 @@ fn validate_and_apply_settings(s: &mut SettingsState, lang: UiLanguage) -> Resul
             });
         }
     }
+    if let Some(c) = s.draft.quick_commands.get_mut(s.selected_cmd_idx) {
+        let trimmed = s.cmd_line_delay_text.trim();
+        if trimmed.is_empty() {
+            c.line_delay_ms = 0;
+            s.cmd_line_delay_text = "0".to_string();
+        } else {
+            c.line_delay_ms = trimmed.parse::<u64>().map_err(|_| match lang {
+                UiLanguage::ZhCn => "快捷指令行间延时必须是非负整数 (ms)".to_string(),
+                UiLanguage::En => {
+                    "Quick command line delay must be a non-negative integer (ms)".to_string()
+                }
+            })?;
+        }
+    }
     for c in &s.draft.quick_commands {
         if c.name.trim().is_empty() {
             return Err(match lang {
@@ -2147,7 +2249,7 @@ fn validate_and_apply_settings(s: &mut SettingsState, lang: UiLanguage) -> Resul
             });
         }
         if c.hex_mode {
-            decode_text_or_hex(&c.data, true, &c.newline).map_err(|e| {
+            encode_quick_command_frames(c).map_err(|e| {
                 format!(
                     "{} '{}': {e}",
                     c.name,

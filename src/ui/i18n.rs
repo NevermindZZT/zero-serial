@@ -67,6 +67,8 @@ pub struct Text {
     pub group_label: &'static str,
     pub payload_label: &'static str,
     pub hex_mode_chk: &'static str,
+    pub line_delay_label: &'static str,
+    pub line_delay_hint: &'static str,
     pub empty_cmds_edit_hint: &'static str,
 
     // Settings - MCP & Service
@@ -184,6 +186,8 @@ const ZH_CN: Text = Text {
     group_label: "分组",
     payload_label: "指令内容",
     hex_mode_chk: "十六进制模式（如 01 03 00 00）",
+    line_delay_label: "行间延时 (ms)",
+    line_delay_hint: "多行指令逐行发送，每行附加换行符并在行间等待指定毫秒（0 = 连续发送）",
     empty_cmds_edit_hint: "点击左侧「+ 新建」添加快捷指令（与 Ctrl+E 和 MCP 实时共享）。",
 
     enable_mcp_chk: "启用内置 HTTP MCP 服务（修改绑定地址需重启生效）",
@@ -298,6 +302,8 @@ const EN: Text = Text {
     group_label: "Group",
     payload_label: "Payload",
     hex_mode_chk: "Hex mode (e.g. 01 03 00 00)",
+    line_delay_label: "Line delay (ms)",
+    line_delay_hint: "Multi-line commands send each line with newline and wait between lines (0 = no pause)",
     empty_cmds_edit_hint: "Click '+ New' to add a quick command (shared with Ctrl+E & MCP).",
 
     enable_mcp_chk: "Enable built-in HTTP MCP Server (restart to apply bind changes)",

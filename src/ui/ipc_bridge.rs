@@ -1,4 +1,5 @@
 use crate::config::Config;
+use crate::daemon::QuickCommandExecution;
 use crate::instance::{CleanupReport, InstanceInfo, ReleaseReport};
 use crate::ipc::{self, IpcEvent, IpcResponse};
 use crate::model::{IpcEndpoint, PortInfo, RuntimeInfo, SerialProfile, SessionStatus, UiLanguage};
@@ -195,7 +196,7 @@ impl IpcBridge {
         })
     }
 
-    pub fn run_quick_cmd(&self, name: &str) -> Result<usize> {
+    pub fn run_quick_cmd(&self, name: &str) -> Result<QuickCommandExecution> {
         let endpoint = self.endpoint.clone();
         let session = self.session.clone();
         let name = name.to_string();
@@ -203,8 +204,9 @@ impl IpcBridge {
             let mut req = ipc::request_with_defaults("run_quick_cmd");
             req.session = Some(session);
             req.name = Some(name);
+            req.wait = false;
             let val = ipc::request(&endpoint, req).await?;
-            Ok(val.get("sent_bytes").and_then(|v| v.as_u64()).unwrap_or(0) as usize)
+            Ok(serde_json::from_value(val)?)
         })
     }
 
