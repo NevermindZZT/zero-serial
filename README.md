@@ -1,5 +1,11 @@
 # zero-serial
 
+![Version](https://img.shields.io/badge/version-v0.1.0-0078D4?style=flat-square)
+![Rust](https://img.shields.io/badge/rust-2021-DEA584?style=flat-square&logo=rust&logoColor=white)
+![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-4B5563?style=flat-square)
+![MCP](https://img.shields.io/badge/MCP-HTTP%20JSON--RPC-10B981?style=flat-square)
+![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)
+
 [English](README.md) | [简体中文](README.zh-CN.md)
 
 A **raw terminal-bridge serial console** built in Rust for **Windows Terminal**, Linux/macOS terminals, and **AI agents via MCP**, featuring **shortcut-triggered native popup UI windows** for connection, settings, and quick commands.
@@ -139,6 +145,9 @@ If you are migrating from the legacy Python `zero-serial-term`, run `zero-serial
 ## Other CLI Modes
 
 ```powershell
+# Show current version
+zero-serial --version
+
 # Open a popup window manually against a running instance
 zero-serial ui --panel connect
 zero-serial ui --panel quick_cmds

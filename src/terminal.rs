@@ -375,10 +375,19 @@ pub async fn run_bridge(
     let cfg = daemon.config_snapshot().await;
     let mut local_echo = cfg.ui.local_echo;
 
+    let ver = env!("CARGO_PKG_VERSION");
     if let Some(rt) = daemon.runtime_info().await {
         if rt.mcp_enabled {
-            notify(&out_tx, &format!("MCP: {}", rt.mcp_endpoint)).await;
+            notify(
+                &out_tx,
+                &format!("zero-serial v{ver} | MCP: {}", rt.mcp_endpoint),
+            )
+            .await;
+        } else {
+            notify(&out_tx, &format!("zero-serial v{ver}")).await;
         }
+    } else {
+        notify(&out_tx, &format!("zero-serial v{ver}")).await;
     }
     notify(
         &out_tx,

@@ -785,7 +785,7 @@ async fn serve(
     if let Some(sess) = daemon.list_sessions().await.into_iter().next() {
         instance::update_current_port(sess.port, None, sess.baudrate);
     }
-    println!("zero-serial service started");
+    println!("zero-serial v{} service started", env!("CARGO_PKG_VERSION"));
     println!("IPC: {}", runtime.ipc.address());
     if runtime.mcp_enabled {
         println!("MCP: {}", runtime.mcp_endpoint);

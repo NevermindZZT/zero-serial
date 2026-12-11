@@ -1,5 +1,11 @@
 # zero-serial
 
+![版本](https://img.shields.io/badge/%E7%89%88%E6%9C%AC-v0.1.0-0078D4?style=flat-square)
+![Rust](https://img.shields.io/badge/rust-2021-DEA584?style=flat-square&logo=rust&logoColor=white)
+![平台](https://img.shields.io/badge/%E5%B9%B3%E5%8F%B0-Windows%20%7C%20Linux%20%7C%20macOS-4B5563?style=flat-square)
+![MCP](https://img.shields.io/badge/MCP-HTTP%20JSON--RPC-10B981?style=flat-square)
+![协议](https://img.shields.io/badge/%E5%8D%8F%E8%AE%AE-MIT-blue?style=flat-square)
+
 [English](README.md) | [简体中文](README.zh-CN.md)
 
 基于 Rust 实现的跨平台**终端桥接串口工具**，专为 **Windows Terminal** 集成、**AI Agent MCP 服务** 与 **快捷指令** 设计，并通过**快捷键弹出独立窗口**完成连接、设置与快捷指令管理。
@@ -138,6 +144,9 @@ http://127.0.0.1:18899/mcp
 ## 其他命令行模式
 
 ```powershell
+# 查看当前版本号
+zero-serial --version
+
 # 手动弹出指定面板（连接已运行的实例）
 zero-serial ui --panel connect
 zero-serial ui --panel quick_cmds

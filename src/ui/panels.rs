@@ -13,6 +13,8 @@ use crate::wt;
 use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke};
 use std::path::PathBuf;
 
+pub const APP_VERSION_TAG: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+
 pub const BAUDRATE_PRESETS: &[u32] = &[
     1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600, 1000000, 1500000,
     2000000,
@@ -582,6 +584,7 @@ pub fn render_connect_panel(
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.heading(RichText::new(t.connect_heading).color(p.text_primary));
+                theme::pill_badge(ui, p.badge_bg, p.text_secondary, APP_VERSION_TAG);
                 ui.add_space(6.0);
                 if is_connected {
                     let st_port = state
@@ -1162,6 +1165,7 @@ pub fn render_quick_cmds_panel(
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.heading(RichText::new(t.quick_heading).color(p.text_primary));
+                theme::pill_badge(ui, p.badge_bg, p.text_secondary, APP_VERSION_TAG);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button(t.lang_toggle_btn).clicked() {
                         toggle_language(ctx, state, bridge, PopupPanel::QuickCmds);
@@ -1442,6 +1446,7 @@ pub fn render_settings_panel(
         .frame(theme::chrome_footer_frame(&p))
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
+                theme::pill_badge(ui, p.badge_bg, p.text_secondary, APP_VERSION_TAG);
                 if !state.settings.feedback.is_empty() {
                     let color = if state.settings.feedback_is_error {
                         p.error
