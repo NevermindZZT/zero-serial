@@ -219,11 +219,19 @@ pub async fn run_bridge(
 
     let mut notified_unconnected = false;
     let mut liveness_tick = tokio::time::interval(Duration::from_millis(250));
+    let mut key_done = false;
+    let mut output_done = false;
 
     loop {
         tokio::select! {
-            _ = &mut key_task => break,
-            _ = &mut output_task => break,
+            _ = &mut key_task => {
+                key_done = true;
+                break;
+            }
+            _ = &mut output_task => {
+                output_done = true;
+                break;
+            }
             _ = liveness_tick.tick() => {
                 if win32::is_console_close_requested()
                     || (had_console && !win32::has_live_console())
@@ -368,9 +376,13 @@ pub async fn run_bridge(
     }
     let _ = daemon.disconnect(&session).await;
     drop(key_rx);
-    let _ = tokio::time::timeout(Duration::from_millis(200), key_task).await;
+    if !key_done {
+        let _ = tokio::time::timeout(Duration::from_millis(200), key_task).await;
+    }
     drop(out_tx);
-    let _ = tokio::time::timeout(Duration::from_millis(200), output_task).await;
+    if !output_done {
+        let _ = tokio::time::timeout(Duration::from_millis(200), output_task).await;
+    }
     Ok(())
 }
 
@@ -538,8 +550,12 @@ pub async fn run(endpoint: &IpcEndpoint, session: String) -> Result<()> {
     let mut input_task =
         tokio::task::spawn_blocking(move || input_loop(input_sender, session, input_stop));
 
+    let mut input_done = false;
     let first_result = tokio::select! {
-        result = &mut input_task => result.context("terminal input task")?,
+        result = &mut input_task => {
+            input_done = true;
+            result.context("terminal input task")?
+        }
         result = &mut reader_task => result.context("terminal reader task")?,
         result = &mut writer_task => result.context("terminal writer task")?,
         result = &mut output_task => result.context("terminal output task")?,
@@ -548,7 +564,9 @@ pub async fn run(endpoint: &IpcEndpoint, session: String) -> Result<()> {
     reader_task.abort();
     writer_task.abort();
     output_task.abort();
-    let _ = input_task.await;
+    if !input_done {
+        let _ = tokio::time::timeout(Duration::from_millis(200), input_task).await;
+    }
     first_result
 }
 

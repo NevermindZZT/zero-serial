@@ -680,12 +680,12 @@ pub fn render_connect_panel(
                             .spacing([10.0, 10.0])
                             .show(ui, |ui| {
                                 ui.label(t.baudrate);
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut state.connect.baudrate)
-                                        .desired_width(120.0),
-                                );
+                                ui.add(theme::singleline_input(
+                                    &mut state.connect.baudrate,
+                                    130.0,
+                                ));
                                 egui::ComboBox::from_id_salt("conn_baud_preset")
-                                    .width(105.0)
+                                    .width(115.0)
                                     .selected_text(t.presets)
                                     .show_ui(ui, |ui| {
                                         for &b in BAUDRATE_PRESETS {
@@ -705,7 +705,7 @@ pub fn render_connect_panel(
 
                                 ui.label(t.data_bits);
                                 egui::ComboBox::from_id_salt("conn_bits")
-                                    .width(105.0)
+                                    .width(115.0)
                                     .selected_text(state.connect.bytesize.to_string())
                                     .show_ui(ui, |ui| {
                                         for b in [5u8, 6, 7, 8] {
@@ -718,7 +718,7 @@ pub fn render_connect_panel(
                                     });
                                 ui.label(t.parity);
                                 egui::ComboBox::from_id_salt("conn_parity")
-                                    .width(115.0)
+                                    .width(130.0)
                                     .selected_text(state.connect.parity.as_str())
                                     .show_ui(ui, |ui| {
                                         for parity in [
@@ -737,7 +737,7 @@ pub fn render_connect_panel(
 
                                 ui.label(t.stop_bits);
                                 egui::ComboBox::from_id_salt("conn_stop")
-                                    .width(105.0)
+                                    .width(115.0)
                                     .selected_text(format!("{:.1}", state.connect.stopbits))
                                     .show_ui(ui, |ui| {
                                         for s in [1.0f32, 2.0] {
@@ -750,7 +750,7 @@ pub fn render_connect_panel(
                                     });
                                 ui.label(t.flow_control);
                                 egui::ComboBox::from_id_salt("conn_flow")
-                                    .width(115.0)
+                                    .width(130.0)
                                     .selected_text(state.connect.flowcontrol.as_str())
                                     .show_ui(ui, |ui| {
                                         for f in [
@@ -769,7 +769,7 @@ pub fn render_connect_panel(
 
                                 ui.label(t.newline);
                                 egui::ComboBox::from_id_salt("conn_nl")
-                                    .width(120.0)
+                                    .width(145.0)
                                     .selected_text(newline_label(
                                         &state.connect.newline_escaped,
                                         t.none,
@@ -922,11 +922,11 @@ pub fn render_quick_cmds_panel(
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.label(RichText::new(t.filter_label).color(p.text_secondary));
-                let combo_w = 132.0;
-                let search_w = (ui.available_width() - combo_w - 10.0).max(180.0);
+                let combo_w = 148.0;
+                let gap = ui.spacing().item_spacing.x;
+                let search_w = (ui.available_width() - combo_w - gap).max(180.0);
                 let resp = ui.add(
-                    egui::TextEdit::singleline(&mut state.quick.search)
-                        .desired_width(search_w)
+                    theme::singleline_input(&mut state.quick.search, search_w)
                         .hint_text(t.filter_hint),
                 );
                 if state.quick.need_focus_search {
@@ -1239,7 +1239,7 @@ fn render_settings_profiles(
             });
             cols[0].add_space(6.0);
 
-            let list_h = (cols[0].available_height() - 68.0).max(160.0);
+            let list_h = (cols[0].available_height() - 92.0).max(140.0);
             let mut newly_selected: Option<usize> = None;
             egui::ScrollArea::vertical()
                 .id_salt("settings_prof_list")
@@ -1295,26 +1295,24 @@ fn render_settings_profiles(
             }
 
             theme::winui_card(&mut cols[1], p, |ui| {
-                let field_w = (ui.available_width() - 96.0).max(160.0);
+                let field_w = (ui.available_width() - 110.0).max(160.0);
+                let pick_w = 88.0;
+                let gap = ui.spacing().item_spacing.x;
+                let split_input_w = (field_w - pick_w - gap).max(90.0);
                 if let Some(prof) = s.draft.profiles.get_mut(s.selected_profile_idx) {
                     egui::Grid::new("prof_form_grid")
                         .num_columns(2)
-                        .spacing([8.0, 8.0])
+                        .spacing([10.0, 10.0])
                         .show(ui, |ui| {
                             ui.label(t.name_label);
-                            ui.add(
-                                egui::TextEdit::singleline(&mut prof.name).desired_width(field_w),
-                            );
+                            ui.add(theme::singleline_input(&mut prof.name, field_w));
                             ui.end_row();
 
                             ui.label(t.port);
                             ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut prof.port)
-                                        .desired_width((field_w - 86.0).max(90.0)),
-                                );
+                                ui.add(theme::singleline_input(&mut prof.port, split_input_w));
                                 egui::ComboBox::from_id_salt("prof_port_pick")
-                                    .width(78.0)
+                                    .width(pick_w)
                                     .selected_text(t.pick_port_btn)
                                     .show_ui(ui, |ui| {
                                         for info in &state.ports {
@@ -1334,17 +1332,17 @@ fn render_settings_profiles(
 
                             ui.label(t.baudrate);
                             ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut s.prof_baud_text)
-                                        .desired_width((field_w - 86.0).max(90.0)),
-                                );
+                                ui.add(theme::singleline_input(
+                                    &mut s.prof_baud_text,
+                                    split_input_w,
+                                ));
                                 if let Ok(b) = s.prof_baud_text.trim().parse::<u32>() {
                                     if b > 0 {
                                         prof.baudrate = b;
                                     }
                                 }
                                 egui::ComboBox::from_id_salt("prof_baud_pick")
-                                    .width(78.0)
+                                    .width(pick_w)
                                     .selected_text(t.presets)
                                     .show_ui(ui, |ui| {
                                         for &b in BAUDRATE_PRESETS {
@@ -1437,9 +1435,7 @@ fn render_settings_profiles(
                             ui.end_row();
 
                             ui.label(t.note_label);
-                            ui.add(
-                                egui::TextEdit::singleline(&mut prof.note).desired_width(field_w),
-                            );
+                            ui.add(theme::singleline_input(&mut prof.note, field_w));
                             ui.end_row();
                         });
                 } else {
@@ -1547,26 +1543,22 @@ fn render_settings_quick_cmds(ui: &mut egui::Ui, state: &mut PopupPanelsState, p
         }
 
         theme::winui_card(&mut cols[1], p, |ui| {
-            let field_w = (ui.available_width() - 96.0).max(160.0);
+            let field_w = (ui.available_width() - 110.0).max(160.0);
             if let Some(c) = s.draft.quick_commands.get_mut(s.selected_cmd_idx) {
                 egui::Grid::new("cmd_form_grid")
                     .num_columns(2)
-                    .spacing([8.0, 8.0])
+                    .spacing([10.0, 10.0])
                     .show(ui, |ui| {
                         ui.label(t.name_label);
-                        ui.add(egui::TextEdit::singleline(&mut c.name).desired_width(field_w));
+                        ui.add(theme::singleline_input(&mut c.name, field_w));
                         ui.end_row();
 
                         ui.label(t.group_label);
-                        ui.add(egui::TextEdit::singleline(&mut c.group).desired_width(field_w));
+                        ui.add(theme::singleline_input(&mut c.group, field_w));
                         ui.end_row();
 
                         ui.label(t.payload_label);
-                        ui.add(
-                            egui::TextEdit::multiline(&mut c.data)
-                                .desired_rows(4)
-                                .desired_width(field_w),
-                        );
+                        ui.add(theme::multiline_input(&mut c.data, field_w, 4));
                         ui.end_row();
 
                         ui.label("");
@@ -1592,7 +1584,7 @@ fn render_settings_quick_cmds(ui: &mut egui::Ui, state: &mut PopupPanelsState, p
                         ui.end_row();
 
                         ui.label(t.note_label);
-                        ui.add(egui::TextEdit::singleline(&mut c.note).desired_width(field_w));
+                        ui.add(theme::singleline_input(&mut c.note, field_w));
                         ui.end_row();
                     });
             } else {
@@ -1631,41 +1623,41 @@ fn render_settings_mcp(
 
         egui::Grid::new("mcp_grid")
             .num_columns(2)
-            .spacing([14.0, 8.0])
+            .spacing([14.0, 10.0])
             .show(ui, |ui| {
                 ui.label(t.mcp_bind_label);
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.settings.draft.service.mcp_bind)
-                        .desired_width(240.0),
-                );
+                ui.add(theme::singleline_input(
+                    &mut state.settings.draft.service.mcp_bind,
+                    260.0,
+                ));
                 ui.end_row();
 
                 ui.label(t.ipc_bind_label);
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.settings.draft.service.ipc_bind)
-                        .desired_width(240.0),
-                );
+                ui.add(theme::singleline_input(
+                    &mut state.settings.draft.service.ipc_bind,
+                    260.0,
+                ));
                 ui.end_row();
 
                 ui.label(t.rx_cap_label);
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.settings.rx_cap_text)
-                        .desired_width(240.0),
-                );
+                ui.add(theme::singleline_input(
+                    &mut state.settings.rx_cap_text,
+                    260.0,
+                ));
                 ui.end_row();
 
                 ui.label(t.tx_queue_label);
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.settings.tx_queue_text)
-                        .desired_width(240.0),
-                );
+                ui.add(theme::singleline_input(
+                    &mut state.settings.tx_queue_text,
+                    260.0,
+                ));
                 ui.end_row();
 
                 ui.label(t.max_read_label);
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.settings.max_read_text)
-                        .desired_width(240.0),
-                );
+                ui.add(theme::singleline_input(
+                    &mut state.settings.max_read_text,
+                    260.0,
+                ));
                 ui.end_row();
             });
     });
@@ -1746,12 +1738,7 @@ fn render_settings_mcp(
             },
         );
         let box_w = ui.available_width();
-        ui.add(
-            egui::TextEdit::multiline(&mut snippet.as_str())
-                .desired_rows(7)
-                .desired_width(box_w)
-                .code_editor(),
-        );
+        ui.add(theme::multiline_input(&mut snippet.as_str(), box_w, 7).code_editor());
     });
 }
 
@@ -1846,10 +1833,9 @@ fn render_settings_logs_wt(
             }
             ui.horizontal(|ui| {
                 ui.label(t.log_dir_label);
-                let dir_w = (ui.available_width() - 20.0).max(220.0);
+                let dir_w = ui.available_width().max(220.0);
                 ui.add(
-                    egui::TextEdit::singleline(&mut state.settings.log_dir_text)
-                        .desired_width(dir_w)
+                    theme::singleline_input(&mut state.settings.log_dir_text, dir_w)
                         .hint_text(t.log_dir_hint),
                 );
             });

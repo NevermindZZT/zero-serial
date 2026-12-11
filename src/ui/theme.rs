@@ -1,8 +1,13 @@
 use crate::model::UiTheme;
 use eframe::egui::{
-    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, RichText, Stroke,
+    self, Align, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin,
+    RichText, Stroke, TextStyle,
 };
 use std::sync::Arc;
+
+pub const CONTROL_HEIGHT: f32 = 32.0;
+pub const INPUT_MARGIN_X: i8 = 10;
+pub const INPUT_MARGIN_Y: i8 = 6;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ThemePalette {
@@ -14,6 +19,7 @@ pub struct ThemePalette {
     pub card_hover_bg: Color32,
     pub card_selected_bg: Color32,
     pub card_border: Color32,
+    pub input_bg: Color32,
     pub control_bg: Color32,
     pub control_hover_bg: Color32,
     pub control_active_bg: Color32,
@@ -46,6 +52,7 @@ pub fn palette(theme: UiTheme) -> ThemePalette {
             card_hover_bg: Color32::from_rgb(51, 51, 51),
             card_selected_bg: Color32::from_rgb(45, 55, 68),
             card_border: Color32::from_rgb(56, 56, 56),
+            input_bg: Color32::from_rgb(34, 34, 34),
             control_bg: Color32::from_rgb(48, 48, 48),
             control_hover_bg: Color32::from_rgb(58, 58, 58),
             control_active_bg: Color32::from_rgb(40, 40, 40),
@@ -75,6 +82,7 @@ pub fn palette(theme: UiTheme) -> ThemePalette {
             card_hover_bg: Color32::from_rgb(246, 248, 252),
             card_selected_bg: Color32::from_rgb(232, 242, 252),
             card_border: Color32::from_rgb(224, 224, 224),
+            input_bg: Color32::from_rgb(255, 255, 255),
             control_bg: Color32::from_rgb(251, 251, 251),
             control_hover_bg: Color32::from_rgb(243, 245, 249),
             control_active_bg: Color32::from_rgb(235, 239, 245),
@@ -104,6 +112,7 @@ pub fn palette(theme: UiTheme) -> ThemePalette {
             card_hover_bg: Color32::from_rgb(44, 50, 74),
             card_selected_bg: Color32::from_rgb(46, 56, 86),
             card_border: Color32::from_rgb(52, 59, 88),
+            input_bg: Color32::from_rgb(29, 32, 48),
             control_bg: Color32::from_rgb(41, 46, 66),
             control_hover_bg: Color32::from_rgb(52, 59, 88),
             control_active_bg: Color32::from_rgb(35, 39, 56),
@@ -170,7 +179,7 @@ pub fn apply_theme(ctx: &egui::Context, theme: UiTheme) {
     visuals.panel_fill = p.mica_bg;
     visuals.window_fill = p.card_bg;
     visuals.faint_bg_color = p.card_alt_bg;
-    visuals.extreme_bg_color = p.control_bg;
+    visuals.extreme_bg_color = p.input_bg;
     visuals.window_stroke = Stroke::new(1.0_f32, p.card_border);
     visuals.window_corner_radius = CornerRadius::same(8);
     visuals.menu_corner_radius = CornerRadius::same(8);
@@ -213,30 +222,78 @@ pub fn apply_theme(ctx: &egui::Context, theme: UiTheme) {
     ctx.set_visuals(visuals);
 
     let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = egui::vec2(8.0, 7.0);
-    style.spacing.button_padding = egui::vec2(12.0, 5.5);
-    style.spacing.text_edit_width = 220.0;
-    style.spacing.combo_width = 160.0;
+    style.text_styles.insert(
+        TextStyle::Small,
+        FontId::new(12.0, FontFamily::Proportional),
+    );
+    style
+        .text_styles
+        .insert(TextStyle::Body, FontId::new(14.5, FontFamily::Proportional));
+    style.text_styles.insert(
+        TextStyle::Button,
+        FontId::new(14.0, FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        TextStyle::Heading,
+        FontId::new(21.0, FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        TextStyle::Monospace,
+        FontId::new(13.5, FontFamily::Monospace),
+    );
+
+    style.spacing.interact_size = egui::vec2(44.0, CONTROL_HEIGHT);
+    style.spacing.item_spacing = egui::vec2(10.0, 8.0);
+    style.spacing.button_padding = egui::vec2(14.0, 6.5);
+    style.spacing.icon_width = 16.0;
+    style.spacing.icon_width_inner = 9.0;
+    style.spacing.icon_spacing = 6.0;
+    style.spacing.text_edit_width = 240.0;
+    style.spacing.combo_width = 170.0;
     style.spacing.scroll.floating = false;
-    style.spacing.scroll.bar_width = 6.0;
-    style.spacing.scroll.bar_inner_margin = 5.0;
+    style.spacing.scroll.bar_width = 7.0;
+    style.spacing.scroll.bar_inner_margin = 6.0;
     style.spacing.scroll.bar_outer_margin = 2.0;
-    style.spacing.scroll.handle_min_length = 28.0;
+    style.spacing.scroll.handle_min_length = 32.0;
     ctx.set_style(style);
+}
+
+pub fn singleline_input<'t>(
+    text: &'t mut dyn egui::TextBuffer,
+    total_width: f32,
+) -> egui::TextEdit<'t> {
+    let inner_w = (total_width - f32::from(INPUT_MARGIN_X) * 2.0).max(40.0);
+    egui::TextEdit::singleline(text)
+        .desired_width(inner_w)
+        .min_size(egui::vec2(0.0, CONTROL_HEIGHT))
+        .margin(Margin::symmetric(INPUT_MARGIN_X, INPUT_MARGIN_Y))
+        .vertical_align(Align::Center)
+}
+
+pub fn multiline_input<'t>(
+    text: &'t mut dyn egui::TextBuffer,
+    total_width: f32,
+    rows: usize,
+) -> egui::TextEdit<'t> {
+    let inner_w = (total_width - f32::from(INPUT_MARGIN_X) * 2.0).max(80.0);
+    egui::TextEdit::multiline(text)
+        .desired_rows(rows)
+        .desired_width(inner_w)
+        .margin(Margin::symmetric(INPUT_MARGIN_X, 8))
 }
 
 pub fn chrome_header_frame(p: &ThemePalette) -> egui::Frame {
     egui::Frame::NONE
         .fill(p.chrome_bg)
         .stroke(Stroke::new(1.0_f32, p.divider))
-        .inner_margin(egui::Margin::symmetric(16, 12))
+        .inner_margin(Margin::symmetric(18, 12))
 }
 
 pub fn chrome_footer_frame(p: &ThemePalette) -> egui::Frame {
     egui::Frame::NONE
         .fill(p.chrome_bg)
         .stroke(Stroke::new(1.0_f32, p.divider))
-        .inner_margin(egui::Margin::symmetric(16, 10))
+        .inner_margin(Margin::symmetric(18, 12))
 }
 
 pub fn card_frame(p: &ThemePalette) -> egui::Frame {
@@ -244,7 +301,7 @@ pub fn card_frame(p: &ThemePalette) -> egui::Frame {
         .fill(p.card_bg)
         .stroke(Stroke::new(1.0_f32, p.card_border))
         .corner_radius(CornerRadius::same(8))
-        .inner_margin(egui::Margin::symmetric(14, 12))
+        .inner_margin(Margin::symmetric(16, 14))
 }
 
 pub fn winui_card<R>(
@@ -267,7 +324,8 @@ pub fn accent_button(
     let btn = egui::Button::new(RichText::new(label).color(p.accent_text).strong())
         .fill(p.accent_fill)
         .stroke(Stroke::new(1.0_f32, p.accent_fill_hover))
-        .corner_radius(CornerRadius::same(5));
+        .corner_radius(CornerRadius::same(5))
+        .min_size(egui::vec2(0.0, CONTROL_HEIGHT));
     ui.add_enabled(enabled, btn)
 }
 
@@ -275,7 +333,7 @@ pub fn pill_badge(ui: &mut egui::Ui, bg: Color32, fg: Color32, text: &str) {
     egui::Frame::NONE
         .fill(bg)
         .corner_radius(CornerRadius::same(4))
-        .inner_margin(egui::Margin::symmetric(6, 2))
+        .inner_margin(Margin::symmetric(8, 3))
         .show(ui, |ui| {
             ui.label(RichText::new(text).small().color(fg));
         });
@@ -311,7 +369,8 @@ pub fn winui_nav_tab(
         egui::Button::new(text)
             .fill(bg)
             .stroke(border)
-            .corner_radius(CornerRadius::same(5)),
+            .corner_radius(CornerRadius::same(5))
+            .min_size(egui::vec2(0.0, CONTROL_HEIGHT + 2.0)),
     );
     if selected {
         let r = resp.rect;

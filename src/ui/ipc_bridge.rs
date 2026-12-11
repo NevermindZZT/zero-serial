@@ -39,17 +39,17 @@ impl PopupPanel {
 
     pub fn size(&self) -> [f32; 2] {
         match self {
-            Self::Connect => [560.0, 490.0],
-            Self::QuickCmds => [680.0, 520.0],
-            Self::Settings => [860.0, 640.0],
+            Self::Connect => [620.0, 560.0],
+            Self::QuickCmds => [740.0, 580.0],
+            Self::Settings => [940.0, 700.0],
         }
     }
 
     pub fn min_size(&self) -> [f32; 2] {
         match self {
-            Self::Connect => [500.0, 440.0],
-            Self::QuickCmds => [560.0, 420.0],
-            Self::Settings => [760.0, 540.0],
+            Self::Connect => [560.0, 490.0],
+            Self::QuickCmds => [620.0, 480.0],
+            Self::Settings => [820.0, 600.0],
         }
     }
 }
