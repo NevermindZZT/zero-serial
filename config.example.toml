@@ -33,6 +33,7 @@ theme = "win_ui_dark"
 local_echo = false
 auto_hide_on_connect = true
 auto_hide_on_quick_cmd = true
+quick_cmds_compact = false
 
 [[profiles]]
 name = "linux-uart"

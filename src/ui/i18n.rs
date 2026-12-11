@@ -34,6 +34,7 @@ pub struct Text {
 
     // Quick Commands panel
     pub quick_heading: &'static str,
+    pub compact_mode_btn: &'static str,
     pub manage_btn: &'static str,
     pub filter_label: &'static str,
     pub filter_hint: &'static str,
@@ -42,6 +43,8 @@ pub struct Text {
     pub empty_quick_cmds: &'static str,
     pub quick_footer_hint: &'static str,
     pub send_btn: &'static str,
+    pub empty_payload: &'static str,
+    pub preview_truncated_suffix: &'static str,
 
     // Settings tabs
     pub settings_heading: &'static str,
@@ -108,6 +111,7 @@ pub struct Text {
     pub theme_label: &'static str,
     pub auto_hide_connect_chk: &'static str,
     pub auto_hide_quick_chk: &'static str,
+    pub quick_cmds_compact_chk: &'static str,
     pub default_echo_chk: &'static str,
     pub logging_title: &'static str,
     pub enable_logging_chk: &'static str,
@@ -172,6 +176,7 @@ const ZH_CN: Text = Text {
     close_esc: "关闭 (Esc)",
 
     quick_heading: "快捷指令",
+    compact_mode_btn: "紧凑模式",
     manage_btn: "管理 (Ctrl+K)",
     filter_label: "筛选：",
     filter_hint: "输入名称、指令内容或备注...",
@@ -180,6 +185,8 @@ const ZH_CN: Text = Text {
     empty_quick_cmds: "暂无快捷指令，点击右上角「管理」或按 Ctrl+K 添加。",
     quick_footer_hint: "↑↓ 选择 · Enter 发送并关闭 · Esc 关闭",
     send_btn: "发送",
+    empty_payload: "（空指令）",
+    preview_truncated_suffix: "...（更多内容请在“管理”中查看）",
 
     settings_heading: "设置",
     tab_profiles: "串口预设",
@@ -240,6 +247,7 @@ const ZH_CN: Text = Text {
     theme_label: "弹窗主题：",
     auto_hide_connect_chk: "连接成功后自动关闭连接窗口",
     auto_hide_quick_chk: "发送快捷指令后自动关闭指令窗口",
+    quick_cmds_compact_chk: "快捷指令面板默认使用紧凑模式（仅显示标题+浮窗预览）",
     default_echo_chk: "终端桥接默认开启本地回显",
     logging_title: "会话日志",
     enable_logging_chk: "启用串口会话日志",
@@ -303,6 +311,7 @@ const EN: Text = Text {
     close_esc: "Close (Esc)",
 
     quick_heading: "Quick Commands",
+    compact_mode_btn: "Compact",
     manage_btn: "Manage (Ctrl+K)",
     filter_label: "Filter:",
     filter_hint: "Type name, payload, or note...",
@@ -311,6 +320,8 @@ const EN: Text = Text {
     empty_quick_cmds: "No quick commands yet. Click 'Manage' or press Ctrl+K to add.",
     quick_footer_hint: "Up/Down Select · Enter Send & Close · Esc Close",
     send_btn: "Send",
+    empty_payload: "(empty)",
+    preview_truncated_suffix: "... (more lines in Manage)",
 
     settings_heading: "Settings",
     tab_profiles: "Serial Profiles",
@@ -371,6 +382,7 @@ const EN: Text = Text {
     theme_label: "Popup Theme:",
     auto_hide_connect_chk: "Auto-close Connect popup after connecting",
     auto_hide_quick_chk: "Auto-close Quick Commands popup after sending",
+    quick_cmds_compact_chk: "Use compact mode in Quick Commands (title list + floating preview)",
     default_echo_chk: "Default local echo ON in terminal bridge",
     logging_title: "Session Logging",
     enable_logging_chk: "Enable session logging",

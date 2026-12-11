@@ -77,6 +77,7 @@ pub struct QuickCmdsState {
     pub group_filter: Option<String>,
     pub selected_idx: usize,
     pub need_focus_search: bool,
+    pub preview_float_height: f32,
     pub status_msg: String,
     pub status_is_error: bool,
 }
@@ -88,6 +89,7 @@ impl Default for QuickCmdsState {
             group_filter: None,
             selected_idx: 0,
             need_focus_search: true,
+            preview_float_height: 120.0,
             status_msg: String::new(),
             status_is_error: false,
         }
@@ -295,6 +297,204 @@ fn toggle_language(
         state.config = saved;
     }
     ctx.send_viewport_cmd(egui::ViewportCommand::Title(panel.title(next).to_string()));
+}
+
+fn toggle_quick_cmds_compact(state: &mut PopupPanelsState, bridge: &IpcBridge) {
+    let next = !state.config.ui.quick_cmds_compact;
+    state.config.ui.quick_cmds_compact = next;
+    state.settings.draft.ui.quick_cmds_compact = next;
+    if let Ok(saved) = bridge.save_config(&state.config) {
+        state.config = saved;
+    }
+}
+
+fn winui_toggle_button(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    active: bool,
+    label: &str,
+) -> egui::Response {
+    let text = if active {
+        RichText::new(label).color(p.accent).strong()
+    } else {
+        RichText::new(label).color(p.text_primary)
+    };
+    let fill = if active {
+        p.card_selected_bg
+    } else {
+        p.control_bg
+    };
+    let border = if active {
+        Stroke::new(1.0_f32, p.accent)
+    } else {
+        Stroke::new(1.0_f32, p.control_border)
+    };
+    ui.add(
+        egui::Button::new(text)
+            .fill(fill)
+            .stroke(border)
+            .corner_radius(CornerRadius::same(5))
+            .min_size(egui::vec2(0.0, theme::CONTROL_HEIGHT)),
+    )
+}
+
+fn render_quick_cmd_badges(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    lang: UiLanguage,
+    cmd: &QuickCommand,
+) {
+    if !cmd.group.trim().is_empty() {
+        theme::pill_badge(ui, p.badge_bg, p.text_secondary, cmd.group.trim());
+    }
+    if cmd.hex_mode {
+        theme::pill_badge(ui, p.hex_badge_bg, p.hex_badge_fg, "HEX");
+    } else {
+        theme::pill_badge(ui, p.badge_bg, p.text_secondary, "TXT");
+    }
+    if cmd.line_delay_ms > 0 {
+        let delay_tag = match lang {
+            UiLanguage::ZhCn => format!("{}ms/行", cmd.line_delay_ms),
+            UiLanguage::En => format!("{}ms/line", cmd.line_delay_ms),
+        };
+        theme::pill_badge(ui, p.card_selected_bg, p.accent, &delay_tag);
+    }
+}
+
+fn format_compact_preview_payload(raw: &str, t: &i18n::Text) -> String {
+    const MAX_LINES: usize = 12;
+    const MAX_CHARS: usize = 800;
+
+    let trimmed = raw.trim_end();
+    if trimmed.is_empty() {
+        return t.empty_payload.to_string();
+    }
+
+    let mut out = String::new();
+    let mut char_count = 0usize;
+    let mut truncated = false;
+    for (idx, line) in trimmed.lines().enumerate() {
+        if idx >= MAX_LINES {
+            truncated = true;
+            break;
+        }
+        if idx > 0 {
+            out.push('\n');
+            char_count += 1;
+        }
+        for ch in line.chars() {
+            if char_count >= MAX_CHARS {
+                truncated = true;
+                break;
+            }
+            out.push(ch);
+            char_count += 1;
+        }
+        if truncated {
+            break;
+        }
+    }
+    if truncated {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(t.preview_truncated_suffix);
+    }
+    out
+}
+
+fn render_quick_cmd_preview_float(
+    ctx: &egui::Context,
+    state: &mut PopupPanelsState,
+    p: &ThemePalette,
+    t: &i18n::Text,
+    cmd: &QuickCommand,
+    central_rect: egui::Rect,
+    focused_rect: Option<egui::Rect>,
+) {
+    let float_w = (central_rect.width() * 0.56).clamp(280.0, 420.0);
+    let float_x = (central_rect.right() - float_w - 22.0).max(central_rect.left() + 8.0);
+    let min_y = central_rect.top() + 4.0;
+    let max_y = (central_rect.bottom() - state.quick.preview_float_height - 4.0).max(min_y);
+    let target_y = focused_rect.map(|r| r.top()).unwrap_or(min_y);
+    let float_y = target_y.clamp(min_y, max_y);
+
+    let frame = egui::Frame::NONE
+        .fill(p.chrome_bg)
+        .stroke(Stroke::new(
+            1.0_f32,
+            if p.is_dark {
+                p.control_hover_border
+            } else {
+                p.card_border
+            },
+        ))
+        .corner_radius(CornerRadius::same(8))
+        .shadow(egui::Shadow {
+            offset: [0, 6],
+            blur: 16,
+            spread: 0,
+            color: egui::Color32::from_black_alpha(if p.is_dark { 120 } else { 38 }),
+        })
+        .inner_margin(Margin::symmetric(14, 10));
+
+    let area_resp = egui::Area::new(egui::Id::new("quick_cmd_preview_float"))
+        .order(egui::Order::Foreground)
+        .interactable(false)
+        .fixed_pos(egui::pos2(float_x, float_y))
+        .show(ctx, |ui| {
+            frame.show(ui, |ui| {
+                let inner_w = (float_w - 28.0).max(200.0);
+                ui.set_min_width(inner_w);
+                ui.set_max_width(inner_w);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                    let title = if cmd.name.trim().is_empty() {
+                        t.empty_payload
+                    } else {
+                        cmd.name.as_str()
+                    };
+                    ui.label(RichText::new(title).strong().color(p.text_primary));
+                    render_quick_cmd_badges(ui, p, state.config.ui.language, cmd);
+                });
+                if !cmd.note.trim().is_empty() {
+                    ui.add_space(3.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(cmd.note.trim()).small().color(p.text_muted),
+                        )
+                        .wrap(),
+                    );
+                }
+                ui.add_space(6.0);
+                let payload = format_compact_preview_payload(&cmd.data, t);
+                let payload_color = if cmd.data.trim_end().is_empty() {
+                    p.text_muted
+                } else {
+                    p.text_primary
+                };
+                egui::Frame::NONE
+                    .fill(p.input_bg)
+                    .stroke(Stroke::new(1.0_f32, p.divider))
+                    .corner_radius(CornerRadius::same(5))
+                    .inner_margin(Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        let box_w = (inner_w - 20.0).max(160.0);
+                        ui.set_min_width(box_w);
+                        ui.set_max_width(box_w);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(payload)
+                                    .monospace()
+                                    .small()
+                                    .color(payload_color),
+                            )
+                            .wrap(),
+                        );
+                    });
+            });
+        });
+    state.quick.preview_float_height = area_resp.response.rect.height();
 }
 
 fn winui_interactive_row(
@@ -970,6 +1170,16 @@ pub fn render_quick_cmds_panel(
                         action = PanelAction::SwitchPanel(PopupPanel::Settings);
                         state.settings.tab = SettingsTab::QuickCmds;
                     }
+                    if winui_toggle_button(
+                        ui,
+                        &p,
+                        state.config.ui.quick_cmds_compact,
+                        t.compact_mode_btn,
+                    )
+                    .clicked()
+                    {
+                        toggle_quick_cmds_compact(state, bridge);
+                    }
                 });
             });
             ui.add_space(8.0);
@@ -1043,11 +1253,18 @@ pub fn render_quick_cmds_panel(
             });
         });
 
+    let compact = state.config.ui.quick_cmds_compact;
+    let mut central_rect = egui::Rect::NOTHING;
+    let mut focused_rect: Option<egui::Rect> = None;
+
     egui::CentralPanel::default()
         .frame(
             egui::Frame::central_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(14, 10)),
         )
         .show(ctx, |ui| {
+            central_rect = ui.max_rect();
+            let float_w = (central_rect.width() * 0.56).clamp(280.0, 420.0);
+            let compact_title_max_w = (central_rect.width() - float_w - 64.0).max(120.0);
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
@@ -1058,7 +1275,8 @@ pub fn render_quick_cmds_panel(
                         });
                         return;
                     }
-                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.spacing_mut().item_spacing.y = if compact { 4.0 } else { 6.0 };
+                    let row_pad = if compact { (12, 6) } else { (14, 9) };
                     for (idx, cmd) in filtered.iter().enumerate() {
                         let selected = idx == state.quick.selected_idx;
                         let resp = winui_interactive_row(
@@ -1066,69 +1284,59 @@ pub fn render_quick_cmds_panel(
                             &p,
                             ("quick_cmd_row", idx),
                             selected,
-                            (14, 9),
+                            row_pad,
                             |ui, inner_w| {
                                 ui.set_width(inner_w);
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(&cmd.name).strong().color(p.text_primary),
-                                    );
-                                    if !cmd.group.trim().is_empty() {
-                                        theme::pill_badge(
-                                            ui,
-                                            p.badge_bg,
-                                            p.text_secondary,
-                                            cmd.group.trim(),
-                                        );
-                                    }
-                                    if cmd.hex_mode {
-                                        theme::pill_badge(
-                                            ui,
-                                            p.hex_badge_bg,
-                                            p.hex_badge_fg,
-                                            "HEX",
-                                        );
+                                if compact {
+                                    let title = if cmd.name.trim().is_empty() {
+                                        t.empty_payload
                                     } else {
-                                        theme::pill_badge(ui, p.badge_bg, p.text_secondary, "TXT");
-                                    }
-                                    if cmd.line_delay_ms > 0 {
-                                        let delay_tag = match state.config.ui.language {
-                                            UiLanguage::ZhCn => {
-                                                format!("{}ms/行", cmd.line_delay_ms)
-                                            }
-                                            UiLanguage::En => {
-                                                format!("{}ms/line", cmd.line_delay_ms)
-                                            }
-                                        };
-                                        theme::pill_badge(
-                                            ui,
-                                            p.card_selected_bg,
-                                            p.accent,
-                                            &delay_tag,
-                                        );
-                                    }
-                                    if !cmd.note.trim().is_empty() {
+                                        cmd.name.as_str()
+                                    };
+                                    let title_w = compact_title_max_w.min(inner_w);
+                                    ui.allocate_ui(egui::vec2(title_w, 0.0), |ui| {
+                                        ui.set_max_width(title_w);
                                         ui.add(
                                             egui::Label::new(
-                                                RichText::new(cmd.note.trim())
-                                                    .small()
-                                                    .color(p.text_muted),
+                                                RichText::new(title).strong().color(p.text_primary),
                                             )
                                             .truncate(),
                                         );
-                                    }
-                                });
-                                ui.add_space(3.0);
-                                let payload_preview = cmd.data.trim_end();
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(payload_preview)
-                                            .monospace()
-                                            .small()
-                                            .color(p.text_secondary),
-                                    )
-                                    .wrap(),
-                                );
+                                    });
+                                } else {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(&cmd.name).strong().color(p.text_primary),
+                                        );
+                                        render_quick_cmd_badges(
+                                            ui,
+                                            &p,
+                                            state.config.ui.language,
+                                            cmd,
+                                        );
+                                        if !cmd.note.trim().is_empty() {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(cmd.note.trim())
+                                                        .small()
+                                                        .color(p.text_muted),
+                                                )
+                                                .truncate(),
+                                            );
+                                        }
+                                    });
+                                    ui.add_space(3.0);
+                                    let payload_preview = cmd.data.trim_end();
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(payload_preview)
+                                                .monospace()
+                                                .small()
+                                                .color(p.text_secondary),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
                             },
                         );
                         if resp.clicked() {
@@ -1140,9 +1348,26 @@ pub fn render_quick_cmds_panel(
                         if arrow_nav && selected {
                             resp.scroll_to_me(Some(egui::Align::Center));
                         }
+                        if selected {
+                            focused_rect = Some(resp.rect);
+                        }
                     }
                 });
         });
+
+    if compact {
+        if let Some(focused_cmd) = filtered.get(state.quick.selected_idx) {
+            render_quick_cmd_preview_float(
+                ctx,
+                state,
+                &p,
+                t,
+                focused_cmd,
+                central_rect,
+                focused_rect,
+            );
+        }
+    }
 
     if let Some(name) = run_cmd_name {
         match bridge.run_quick_cmd(&name) {
@@ -2273,6 +2498,10 @@ fn render_settings_logs_wt(
             &mut state.settings.draft.ui.auto_hide_on_quick_cmd,
             t.auto_hide_quick_chk,
         );
+        ui.checkbox(
+            &mut state.settings.draft.ui.quick_cmds_compact,
+            t.quick_cmds_compact_chk,
+        );
         ui.checkbox(&mut state.settings.draft.ui.local_echo, t.default_echo_chk);
     });
 
@@ -2682,4 +2911,44 @@ fn newline_label(escaped: &str, none_label: &'static str) -> &'static str {
         }
     }
     "Custom"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_compact_preview_payload;
+    use crate::config::UiConfig;
+    use crate::model::UiLanguage;
+    use crate::ui::i18n;
+
+    #[test]
+    fn compact_preview_empty_and_multiline_bounds() {
+        let t = i18n::tr(UiLanguage::En);
+        assert_eq!(format_compact_preview_payload("   \n ", t), t.empty_payload);
+
+        let short = "echo hello\necho world\n";
+        assert_eq!(
+            format_compact_preview_payload(short, t),
+            "echo hello\necho world"
+        );
+
+        let many = (1..=20)
+            .map(|n| format!("line-{n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let formatted = format_compact_preview_payload(&many, t);
+        assert!(formatted.contains("line-1"));
+        assert!(formatted.contains("line-12"));
+        assert!(!formatted.contains("line-13"));
+        assert!(formatted.ends_with(t.preview_truncated_suffix));
+    }
+
+    #[test]
+    fn ui_config_defaults_compact_false() {
+        let cfg = UiConfig::default();
+        assert!(!cfg.quick_cmds_compact);
+        let parsed: UiConfig = toml::from_str("language = \"zh_cn\"").unwrap();
+        assert!(!parsed.quick_cmds_compact);
+        let parsed_true: UiConfig = toml::from_str("quick_cmds_compact = true").unwrap();
+        assert!(parsed_true.quick_cmds_compact);
+    }
 }

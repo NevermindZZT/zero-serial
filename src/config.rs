@@ -129,6 +129,8 @@ pub struct UiConfig {
     pub auto_hide_on_connect: bool,
     #[serde(default = "default_true")]
     pub auto_hide_on_quick_cmd: bool,
+    #[serde(default)]
+    pub quick_cmds_compact: bool,
 }
 
 impl Default for UiConfig {
@@ -139,6 +141,7 @@ impl Default for UiConfig {
             local_echo: false,
             auto_hide_on_connect: true,
             auto_hide_on_quick_cmd: true,
+            quick_cmds_compact: false,
         }
     }
 }
