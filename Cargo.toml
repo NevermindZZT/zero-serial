@@ -3,6 +3,8 @@ name = "zero-serial"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
+readme = "README.md"
+repository = "https://github.com/NevermindZZT/zero-serial"
 description = "Cross-platform high-throughput serial service with terminal attach and MCP HTTP"
 
 [dependencies]
