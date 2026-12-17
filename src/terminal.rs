@@ -41,6 +41,7 @@ struct UiChildGuard {
     _job: Option<win32::ChildJobGuard>,
     endpoint: IpcEndpoint,
     session: String,
+    spawn_closed_seq: usize,
 }
 
 impl UiChildGuard {
@@ -50,17 +51,42 @@ impl UiChildGuard {
             _job: None,
             endpoint,
             session,
+            spawn_closed_seq: 0,
         }
     }
 
-    /// Returns true if an already-open popup window is alive (so we can switch its panel via IPC).
-    /// Otherwise spawns a fresh popup process for `panel` and returns false.
-    fn open_or_switch(&mut self, panel: &str, terminal_hwnd: isize) -> bool {
+    fn prewarm(&mut self, closed_seq: usize) {
         let already_alive = match self.child.as_mut() {
             Some(child) => matches!(child.try_wait(), Ok(None)),
             None => false,
         };
         if already_alive {
+            return;
+        }
+        self._job = None;
+        self.spawn_closed_seq = closed_seq;
+        self.child = spawn_ui_process(&self.endpoint, &self.session, "connect", 0, true);
+        if let Some(child) = &self.child {
+            self._job = win32::ChildJobGuard::attach(child);
+            win32::allow_set_foreground_pid(child.id());
+        }
+    }
+
+    /// Returns true if a live/starting popup host handles the request via IPC;
+    /// spawns a fresh pre-warmed popup host if no live host is present.
+    fn open_or_switch(
+        &mut self,
+        panel: &str,
+        terminal_hwnd: isize,
+        ui_subscribed: bool,
+        closed_seq: usize,
+    ) -> bool {
+        let already_alive = match self.child.as_mut() {
+            Some(child) => matches!(child.try_wait(), Ok(None)),
+            None => false,
+        };
+        let child_is_closing = !ui_subscribed && closed_seq != self.spawn_closed_seq;
+        if already_alive && !child_is_closing {
             if let Some(child) = &self.child {
                 win32::allow_set_foreground_pid(child.id());
             }
@@ -69,11 +95,13 @@ impl UiChildGuard {
         }
         win32::allow_set_foreground();
         self._job = None;
-        self.child = spawn_ui_process(&self.endpoint, &self.session, panel, terminal_hwnd);
+        self.spawn_closed_seq = closed_seq;
+        self.child = spawn_ui_process(&self.endpoint, &self.session, panel, terminal_hwnd, true);
         if let Some(child) = &self.child {
             self._job = win32::ChildJobGuard::attach(child);
             win32::allow_set_foreground_pid(child.id());
         }
+        // Always push the target panel so the pre-warmed host immediately shows `panel` once ready.
         false
     }
 
@@ -111,6 +139,7 @@ fn spawn_ui_process(
     session: &str,
     panel: &str,
     terminal_hwnd: isize,
+    prewarm: bool,
 ) -> Option<Child> {
     let exe = std::env::current_exe().ok()?;
     let mut cmd = Command::new(exe);
@@ -124,8 +153,11 @@ fn spawn_ui_process(
         .arg("--session")
         .arg(session)
         .arg("--terminal-hwnd")
-        .arg(terminal_hwnd.to_string())
-        .stdin(Stdio::null())
+        .arg(terminal_hwnd.to_string());
+    if prewarm {
+        cmd.arg("--prewarm");
+    }
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     cmd.spawn().ok()
@@ -398,6 +430,7 @@ pub async fn run_bridge(
 
     // Subscribe to daemon events before initial connect so we catch SessionConnected
     let mut daemon_events = daemon.subscribe_events();
+    ui_child.prewarm(daemon.ui_closed_seq());
     let mut rx_forwarder: Option<JoinHandle<()>> = None;
     let mut bound_profile: Option<SerialProfile> = None;
     let mut is_connected = false;
@@ -709,44 +742,68 @@ pub async fn run_bridge(
                     }
                     KeyCode::Char('o') | KeyCode::Char('O') if ctrl => {
                         let hwnd = win32::capture_terminal_hwnd();
-                        if ui_child.open_or_switch("connect", hwnd) {
-                            daemon.push_ui_panel("connect", hwnd);
-                        }
+                        let _ = ui_child.open_or_switch(
+                            "connect",
+                            hwnd,
+                            daemon.has_active_ui(),
+                            daemon.ui_closed_seq(),
+                        );
+                        daemon.push_ui_panel("connect", hwnd);
                         continue;
                     }
                     KeyCode::Char('\x0f') => {
                         let hwnd = win32::capture_terminal_hwnd();
-                        if ui_child.open_or_switch("connect", hwnd) {
-                            daemon.push_ui_panel("connect", hwnd);
-                        }
+                        let _ = ui_child.open_or_switch(
+                            "connect",
+                            hwnd,
+                            daemon.has_active_ui(),
+                            daemon.ui_closed_seq(),
+                        );
+                        daemon.push_ui_panel("connect", hwnd);
                         continue;
                     }
                     KeyCode::Char('k') | KeyCode::Char('K') if ctrl => {
                         let hwnd = win32::capture_terminal_hwnd();
-                        if ui_child.open_or_switch("settings", hwnd) {
-                            daemon.push_ui_panel("settings", hwnd);
-                        }
+                        let _ = ui_child.open_or_switch(
+                            "settings",
+                            hwnd,
+                            daemon.has_active_ui(),
+                            daemon.ui_closed_seq(),
+                        );
+                        daemon.push_ui_panel("settings", hwnd);
                         continue;
                     }
                     KeyCode::Char('\x0b') => {
                         let hwnd = win32::capture_terminal_hwnd();
-                        if ui_child.open_or_switch("settings", hwnd) {
-                            daemon.push_ui_panel("settings", hwnd);
-                        }
+                        let _ = ui_child.open_or_switch(
+                            "settings",
+                            hwnd,
+                            daemon.has_active_ui(),
+                            daemon.ui_closed_seq(),
+                        );
+                        daemon.push_ui_panel("settings", hwnd);
                         continue;
                     }
                     KeyCode::Char('e') | KeyCode::Char('E') if ctrl => {
                         let hwnd = win32::capture_terminal_hwnd();
-                        if ui_child.open_or_switch("quick_cmds", hwnd) {
-                            daemon.push_ui_panel("quick_cmds", hwnd);
-                        }
+                        let _ = ui_child.open_or_switch(
+                            "quick_cmds",
+                            hwnd,
+                            daemon.has_active_ui(),
+                            daemon.ui_closed_seq(),
+                        );
+                        daemon.push_ui_panel("quick_cmds", hwnd);
                         continue;
                     }
                     KeyCode::Char('\x05') => {
                         let hwnd = win32::capture_terminal_hwnd();
-                        if ui_child.open_or_switch("quick_cmds", hwnd) {
-                            daemon.push_ui_panel("quick_cmds", hwnd);
-                        }
+                        let _ = ui_child.open_or_switch(
+                            "quick_cmds",
+                            hwnd,
+                            daemon.has_active_ui(),
+                            daemon.ui_closed_seq(),
+                        );
+                        daemon.push_ui_panel("quick_cmds", hwnd);
                         continue;
                     }
                     KeyCode::Char('u') | KeyCode::Char('U') if ctrl => {

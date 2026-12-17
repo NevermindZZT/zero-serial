@@ -114,6 +114,7 @@ pub struct SettingsState {
     pub log_dir_text: String,
     pub show_token: bool,
     pub wt_settings_path: Option<PathBuf>,
+    pub wt_path_checked: bool,
     pub feedback: String,
     pub feedback_is_error: bool,
 }
@@ -140,13 +141,21 @@ impl SettingsState {
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
             show_token: false,
-            wt_settings_path: wt::find_wt_settings_path(),
+            wt_settings_path: None,
+            wt_path_checked: false,
             feedback: String::new(),
             feedback_is_error: false,
         };
         s.sync_profile_fields();
         s.sync_cmd_fields();
         s
+    }
+
+    pub fn ensure_wt_path(&mut self) {
+        if !self.wt_path_checked {
+            self.wt_settings_path = wt::find_wt_settings_path();
+            self.wt_path_checked = true;
+        }
     }
 
     pub fn sync_profile_fields(&mut self) {
@@ -220,13 +229,30 @@ impl PopupPanelsState {
         }
     }
 
+    pub fn apply_ports(&mut self, ports: Vec<PortInfo>) {
+        self.ports = ports;
+        if self.connect.port.is_empty() {
+            if let Some(first) = self.ports.first() {
+                self.connect.port = first.port.clone();
+            }
+        }
+    }
+
+    pub fn apply_instances(&mut self, instances: Vec<InstanceInfo>) {
+        self.instances = instances;
+    }
+
     pub fn apply_snapshot(&mut self, snap: SnapshotData, panel: PopupPanel) {
         self.config = snap.config;
-        self.ports = snap.ports;
+        if !snap.ports.is_empty() {
+            self.ports = snap.ports;
+        }
         self.status = snap.status;
         self.runtime = snap.runtime;
         self.log_path = snap.log_path;
-        self.instances = snap.instances;
+        if !snap.instances.is_empty() {
+            self.instances = snap.instances;
+        }
 
         if self.connect.port.is_empty() {
             if let Some(first) = self.ports.first() {
@@ -2571,6 +2597,7 @@ fn render_settings_logs_wt(
     ui.add_space(10.0);
 
     theme::winui_card(ui, p, |ui| {
+        state.settings.ensure_wt_path();
         ui.label(RichText::new(t.wt_title).strong().color(p.text_primary));
         ui.add_space(4.0);
         let wt_path = state

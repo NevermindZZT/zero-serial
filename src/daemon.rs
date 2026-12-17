@@ -9,6 +9,7 @@ use anyhow::{bail, Result};
 use bytes::Bytes;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, Mutex, RwLock};
@@ -51,6 +52,18 @@ pub enum DaemonEvent {
     },
 }
 
+pub struct UiSubscriberGuard {
+    count: Arc<AtomicUsize>,
+    closed_seq: Arc<AtomicUsize>,
+}
+
+impl Drop for UiSubscriberGuard {
+    fn drop(&mut self) {
+        self.count.fetch_sub(1, Ordering::AcqRel);
+        self.closed_seq.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
 #[derive(Clone)]
 pub struct Daemon {
     config: Arc<RwLock<Config>>,
@@ -62,6 +75,8 @@ pub struct Daemon {
     live_token: Arc<RwLock<String>>,
     events: broadcast::Sender<DaemonEvent>,
     pending_panel: Arc<std::sync::Mutex<Option<(String, isize, Instant)>>>,
+    active_ui_subscribers: Arc<AtomicUsize>,
+    ui_closed_seq: Arc<AtomicUsize>,
 }
 
 impl Daemon {
@@ -86,7 +101,25 @@ impl Daemon {
             live_token: Arc::new(RwLock::new(initial_token)),
             events,
             pending_panel: Arc::new(std::sync::Mutex::new(None)),
+            active_ui_subscribers: Arc::new(AtomicUsize::new(0)),
+            ui_closed_seq: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    pub fn enter_ui_subscriber(&self) -> UiSubscriberGuard {
+        self.active_ui_subscribers.fetch_add(1, Ordering::AcqRel);
+        UiSubscriberGuard {
+            count: self.active_ui_subscribers.clone(),
+            closed_seq: self.ui_closed_seq.clone(),
+        }
+    }
+
+    pub fn has_active_ui(&self) -> bool {
+        self.active_ui_subscribers.load(Ordering::Acquire) > 0
+    }
+
+    pub fn ui_closed_seq(&self) -> usize {
+        self.ui_closed_seq.load(Ordering::Acquire)
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<DaemonEvent> {
@@ -836,5 +869,20 @@ mod tests {
             other => panic!("unexpected daemon event: {other:?}"),
         }
         assert!(daemon.session("local").await.is_err());
+    }
+
+    #[test]
+    fn ui_subscriber_guard_tracks_active_and_closed_seq() {
+        let daemon = Daemon::with_config_path(Config::default(), None);
+        assert!(!daemon.has_active_ui());
+        let initial_seq = daemon.ui_closed_seq();
+
+        let guard = daemon.enter_ui_subscriber();
+        assert!(daemon.has_active_ui());
+        assert_eq!(daemon.ui_closed_seq(), initial_seq);
+
+        drop(guard);
+        assert!(!daemon.has_active_ui());
+        assert_eq!(daemon.ui_closed_seq(), initial_seq + 1);
     }
 }

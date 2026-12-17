@@ -304,7 +304,9 @@ async fn handle_client(stream: TcpStream, daemon: Arc<Daemon>, token: String) ->
                         let mut receiver = daemon.subscribe_events();
                         let sender = event_sender.clone();
                         let initial_pending = daemon.take_recent_pending_panel(Duration::from_secs(3));
+                        let ui_guard = daemon.enter_ui_subscriber();
                         ui_task = Some(tokio::spawn(async move {
+                            let _ui_guard = ui_guard;
                             if let Some((panel, terminal_hwnd)) = initial_pending {
                                 let event = IpcEvent {
                                     kind: "event".to_string(),
@@ -348,6 +350,11 @@ async fn handle_client(stream: TcpStream, daemon: Arc<Daemon>, token: String) ->
                     "detach" => {
                         if let Some(task) = subscription_task.take() { task.abort(); }
                         write_response(&mut writer, response_ok(request_id, json!({"detached": true}))).await?;
+                    }
+                    "ui_closing" => {
+                        if let Some(task) = ui_task.take() { task.abort(); }
+                        write_response(&mut writer, response_ok(request_id, json!({"closing": true}))).await?;
+                        break;
                     }
                     "close" => break,
                     _ => {
@@ -395,6 +402,22 @@ async fn dispatch(daemon: &Daemon, request: IpcRequest) -> Result<Value> {
             Ok(json!({"token": new_token}))
         }
         "get_config" => Ok(serde_json::to_value(daemon.config_snapshot().await)?),
+        "get_snapshot" => {
+            let config = daemon.config_snapshot().await;
+            let status = daemon.status(&session).await.ok();
+            let runtime = daemon.runtime_info().await;
+            let log_path = daemon
+                .session(&session)
+                .await
+                .ok()
+                .and_then(|s| s.log_path());
+            Ok(json!({
+                "config": config,
+                "status": status,
+                "runtime": runtime,
+                "log_path": log_path,
+            }))
+        }
         "save_config" => {
             let next = request
                 .config
@@ -824,5 +847,16 @@ mod tests {
         assert_eq!(request.op, "read");
         assert!(request.token.is_none());
         assert!(request.id.is_some());
+    }
+
+    #[tokio::test]
+    async fn dispatch_get_snapshot_returns_fast_state() {
+        let daemon = super::Daemon::with_config_path(crate::config::Config::default(), None);
+        let req = request_with_defaults("get_snapshot");
+        let val = super::dispatch(&daemon, req).await.unwrap();
+        assert!(val.get("config").is_some());
+        assert!(val.get("status").is_some());
+        assert!(val.get("runtime").is_some());
+        assert!(val.get("log_path").is_some());
     }
 }
