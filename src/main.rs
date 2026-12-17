@@ -66,6 +66,8 @@ enum Command {
         token: Option<String>,
         #[arg(long, default_value_t = 0)]
         terminal_hwnd: isize,
+        #[arg(long)]
+        prewarm: bool,
     },
     /// Run headless background service (IPC + MCP) without terminal bridge
     Serve {
@@ -306,6 +308,7 @@ fn run_cli() -> Result<()> {
             address,
             token,
             terminal_hwnd,
+            prewarm,
         }) => {
             let endpoint = resolve_endpoint(address.as_deref(), token)?;
             return ui::run_popup_host(
@@ -313,6 +316,7 @@ fn run_cli() -> Result<()> {
                 session,
                 PopupPanel::from_name(&panel),
                 terminal_hwnd,
+                prewarm,
             );
         }
         _ => {}

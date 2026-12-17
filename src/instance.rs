@@ -313,6 +313,14 @@ pub fn cleanup_orphans_on_startup() -> CleanupReport {
 }
 
 pub async fn release_port_holders(port: &str, terminate_if_needed: bool) -> ReleaseReport {
+    release_port_holders_with_policy(port, terminate_if_needed, true).await
+}
+
+pub async fn release_port_holders_with_policy(
+    port: &str,
+    terminate_if_needed: bool,
+    release_live_peers: bool,
+) -> ReleaseReport {
     let target = port.trim();
     let mut report = ReleaseReport {
         port: target.to_string(),
@@ -332,6 +340,9 @@ pub async fn release_port_holders(port: &str, terminate_if_needed: bool) -> Rele
             .port
             .as_deref()
             .is_some_and(|p| p.eq_ignore_ascii_case(target));
+        if matches_port && !inst.orphan && !release_live_peers {
+            continue;
+        }
         if !matches_port && !(inst.orphan && terminate_if_needed) {
             continue;
         }

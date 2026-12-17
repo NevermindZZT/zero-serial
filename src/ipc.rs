@@ -1,5 +1,6 @@
 use crate::config::Config;
 use crate::daemon::{Daemon, DaemonEvent};
+use crate::logging;
 use crate::model::{IpcEndpoint, QuickCommand, SerialProfile};
 use crate::wire::{read_frame, write_frame};
 use anyhow::{bail, Context, Result};
@@ -76,6 +77,10 @@ pub struct IpcEvent {
     pub panel: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub terminal_hwnd: Option<isize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unexpected: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 pub struct IpcServer {
@@ -210,36 +215,85 @@ async fn handle_client(stream: TcpStream, daemon: Arc<Daemon>, token: String) ->
                         };
                         let sender = event_sender.clone();
                         let event_session = session_id.clone();
+                        let mut daemon_events = daemon.subscribe_events();
                         subscription_task = Some(tokio::spawn(async move {
                             loop {
-                                match receiver.recv().await {
-                                    Ok(data) => {
-                                        let event = IpcEvent {
-                                            kind: "event".to_string(),
-                                            event: "rx".to_string(),
-                                            session: event_session.clone(),
-                                            data_b64: Some(base64::engine::general_purpose::STANDARD.encode(&data)),
-                                            cursor: Some(session.current_cursor()),
-                                            dropped: None,
-                                            panel: None,
-                                            terminal_hwnd: None,
-                                        };
-                                        if sender.send(event).await.is_err() { break; }
+                                tokio::select! {
+                                    rx_res = receiver.recv() => {
+                                        match rx_res {
+                                            Ok(data) => {
+                                                let event = IpcEvent {
+                                                    kind: "event".to_string(),
+                                                    event: "rx".to_string(),
+                                                    session: event_session.clone(),
+                                                    data_b64: Some(base64::engine::general_purpose::STANDARD.encode(&data)),
+                                                    cursor: Some(session.current_cursor()),
+                                                    dropped: None,
+                                                    panel: None,
+                                                    terminal_hwnd: None,
+                                                    unexpected: None,
+                                                    reason: None,
+                                                };
+                                                if sender.send(event).await.is_err() { break; }
+                                            }
+                                            Err(broadcast::error::RecvError::Lagged(count)) => {
+                                                let event = IpcEvent {
+                                                    kind: "event".to_string(),
+                                                    event: "rx_lagged".to_string(),
+                                                    session: event_session.clone(),
+                                                    data_b64: None,
+                                                    cursor: Some(session.current_cursor()),
+                                                    dropped: Some(count),
+                                                    panel: None,
+                                                    terminal_hwnd: None,
+                                                    unexpected: None,
+                                                    reason: None,
+                                                };
+                                                if sender.send(event).await.is_err() { break; }
+                                            }
+                                            Err(broadcast::error::RecvError::Closed) => break,
+                                        }
                                     }
-                                    Err(broadcast::error::RecvError::Lagged(count)) => {
-                                        let event = IpcEvent {
-                                            kind: "event".to_string(),
-                                            event: "rx_lagged".to_string(),
-                                            session: event_session.clone(),
-                                            data_b64: None,
-                                            cursor: Some(session.current_cursor()),
-                                            dropped: Some(count),
-                                            panel: None,
-                                            terminal_hwnd: None,
-                                        };
-                                        if sender.send(event).await.is_err() { break; }
+                                    ev_res = daemon_events.recv() => {
+                                        match ev_res {
+                                            Ok(DaemonEvent::SessionDisconnected { session: ev_sess, unexpected, reason, .. }) if ev_sess == event_session => {
+                                                let event = IpcEvent {
+                                                    kind: "event".to_string(),
+                                                    event: "disconnected".to_string(),
+                                                    session: event_session.clone(),
+                                                    data_b64: None,
+                                                    cursor: None,
+                                                    dropped: None,
+                                                    panel: None,
+                                                    terminal_hwnd: None,
+                                                    unexpected: Some(unexpected),
+                                                    reason,
+                                                };
+                                                let _ = sender.send(event).await;
+                                                break;
+                                            }
+                                            Ok(DaemonEvent::Notice { session: ev_sess, text })
+                                                if ev_sess.as_deref().is_none_or(|s| s == event_session) =>
+                                            {
+                                                let event = IpcEvent {
+                                                    kind: "event".to_string(),
+                                                    event: "notice".to_string(),
+                                                    session: event_session.clone(),
+                                                    data_b64: None,
+                                                    cursor: None,
+                                                    dropped: None,
+                                                    panel: None,
+                                                    terminal_hwnd: None,
+                                                    unexpected: None,
+                                                    reason: Some(text),
+                                                };
+                                                if sender.send(event).await.is_err() { break; }
+                                            }
+                                            Ok(_) => {}
+                                            Err(broadcast::error::RecvError::Lagged(_)) => {}
+                                            Err(broadcast::error::RecvError::Closed) => break,
+                                        }
                                     }
-                                    Err(broadcast::error::RecvError::Closed) => break,
                                 }
                             }
                         }));
@@ -250,7 +304,9 @@ async fn handle_client(stream: TcpStream, daemon: Arc<Daemon>, token: String) ->
                         let mut receiver = daemon.subscribe_events();
                         let sender = event_sender.clone();
                         let initial_pending = daemon.take_recent_pending_panel(Duration::from_secs(3));
+                        let ui_guard = daemon.enter_ui_subscriber();
                         ui_task = Some(tokio::spawn(async move {
+                            let _ui_guard = ui_guard;
                             if let Some((panel, terminal_hwnd)) = initial_pending {
                                 let event = IpcEvent {
                                     kind: "event".to_string(),
@@ -261,6 +317,8 @@ async fn handle_client(stream: TcpStream, daemon: Arc<Daemon>, token: String) ->
                                     dropped: None,
                                     panel: Some(panel),
                                     terminal_hwnd: Some(terminal_hwnd),
+                                    unexpected: None,
+                                    reason: None,
                                 };
                                 if sender.send(event).await.is_err() { return; }
                             }
@@ -276,6 +334,8 @@ async fn handle_client(stream: TcpStream, daemon: Arc<Daemon>, token: String) ->
                                             dropped: None,
                                             panel: Some(panel),
                                             terminal_hwnd: Some(terminal_hwnd),
+                                            unexpected: None,
+                                            reason: None,
                                         };
                                         if sender.send(event).await.is_err() { break; }
                                     }
@@ -290,6 +350,11 @@ async fn handle_client(stream: TcpStream, daemon: Arc<Daemon>, token: String) ->
                     "detach" => {
                         if let Some(task) = subscription_task.take() { task.abort(); }
                         write_response(&mut writer, response_ok(request_id, json!({"detached": true}))).await?;
+                    }
+                    "ui_closing" => {
+                        if let Some(task) = ui_task.take() { task.abort(); }
+                        write_response(&mut writer, response_ok(request_id, json!({"closing": true}))).await?;
+                        break;
                     }
                     "close" => break,
                     _ => {
@@ -327,12 +392,32 @@ async fn dispatch(daemon: &Daemon, request: IpcRequest) -> Result<Value> {
         "list_ports" => Ok(json!({"ports": daemon.list_ports().await?})),
         "list_sessions" => Ok(json!({"sessions": daemon.list_sessions().await})),
         "status" | "get_status" => Ok(serde_json::to_value(daemon.status(&session).await?)?),
+        "session_profile" => {
+            let sess = daemon.session(&session).await?;
+            Ok(serde_json::to_value(sess.profile())?)
+        }
         "runtime_info" => Ok(serde_json::to_value(daemon.runtime_info().await)?),
         "refresh_mcp_token" => {
             let new_token = daemon.refresh_mcp_token(request.token).await?;
             Ok(json!({"token": new_token}))
         }
         "get_config" => Ok(serde_json::to_value(daemon.config_snapshot().await)?),
+        "get_snapshot" => {
+            let config = daemon.config_snapshot().await;
+            let status = daemon.status(&session).await.ok();
+            let runtime = daemon.runtime_info().await;
+            let log_path = daemon
+                .session(&session)
+                .await
+                .ok()
+                .and_then(|s| s.log_path());
+            Ok(json!({
+                "config": config,
+                "status": status,
+                "runtime": runtime,
+                "log_path": log_path,
+            }))
+        }
         "save_config" => {
             let next = request
                 .config
@@ -420,6 +505,34 @@ async fn dispatch(daemon: &Daemon, request: IpcRequest) -> Result<Value> {
         "log_path" => {
             let session = daemon.session(&session).await?;
             Ok(json!({"path": session.log_path()}))
+        }
+        "read_log_tail" => {
+            let session = daemon.session(&session).await?;
+            session.flush_log().await?;
+            let path = session
+                .log_path()
+                .ok_or_else(|| anyhow::anyhow!("logging is disabled"))?;
+            let lines = request.max_bytes.unwrap_or(50);
+            let entries = logging::read_tail(std::path::Path::new(&path), lines).await?;
+            Ok(json!({"path": path, "entries": entries}))
+        }
+        "save_log" => {
+            let session = daemon.session(&session).await?;
+            session.flush_log().await?;
+            let source = session
+                .log_path()
+                .ok_or_else(|| anyhow::anyhow!("logging is disabled"))?;
+            if let Some(destination) = request.data.filter(|s| !s.trim().is_empty()) {
+                if let Some(parent) = std::path::Path::new(&destination).parent() {
+                    if !parent.as_os_str().is_empty() {
+                        tokio::fs::create_dir_all(parent).await?;
+                    }
+                }
+                tokio::fs::copy(&source, &destination).await?;
+                Ok(json!({"path": destination}))
+            } else {
+                Ok(json!({"path": source}))
+            }
         }
         "list_instances" => Ok(json!({
             "instances": crate::instance::list_active_instances()
@@ -734,5 +847,16 @@ mod tests {
         assert_eq!(request.op, "read");
         assert!(request.token.is_none());
         assert!(request.id.is_some());
+    }
+
+    #[tokio::test]
+    async fn dispatch_get_snapshot_returns_fast_state() {
+        let daemon = super::Daemon::with_config_path(crate::config::Config::default(), None);
+        let req = request_with_defaults("get_snapshot");
+        let val = super::dispatch(&daemon, req).await.unwrap();
+        assert!(val.get("config").is_some());
+        assert!(val.get("status").is_some());
+        assert!(val.get("runtime").is_some());
+        assert!(val.get("log_path").is_some());
     }
 }

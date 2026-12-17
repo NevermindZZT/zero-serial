@@ -32,12 +32,17 @@ mod imp {
     type Bool = i32;
 
     const ASFW_ANY: Dword = 0xFFFF_FFFF;
+    const SW_HIDE: i32 = 0;
     const SW_SHOW: i32 = 5;
+    const SW_SHOWNA: i32 = 8;
     const SM_CXSCREEN: i32 = 0;
     const SM_CYSCREEN: i32 = 1;
     const HWND_TOPMOST: isize = -1;
+    const SWP_ASYNCWINDOWPOS: u32 = 0x4000;
     const SWP_NOMOVE: u32 = 0x0002;
     const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
     const SWP_SHOWWINDOW: u32 = 0x0040;
     const MONITOR_DEFAULTTONEAREST: Dword = 2;
     const TH32CS_SNAPPROCESS: Dword = 0x0000_0002;
@@ -137,6 +142,7 @@ mod imp {
         fn SetForegroundWindow(hwnd: Hwnd) -> Bool;
         fn BringWindowToTop(hwnd: Hwnd) -> Bool;
         fn ShowWindow(hwnd: Hwnd, n_cmd_show: i32) -> Bool;
+        fn ShowWindowAsync(hwnd: Hwnd, n_cmd_show: i32) -> Bool;
         fn SetWindowPos(
             hwnd: Hwnd,
             hwnd_insert_after: Hwnd,
@@ -437,13 +443,53 @@ mod imp {
             let (x, y) = centered_physical_origin(work, anchor, win_w, win_h);
             let _ = SetWindowPos(
                 popup_hwnd,
-                HWND_TOPMOST as Hwnd,
+                std::ptr::null_mut(),
                 x,
                 y,
                 0,
                 0,
-                SWP_NOSIZE | SWP_SHOWWINDOW,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
             );
+        }
+    }
+
+    type DwmSetAttrFn = extern "system" fn(Hwnd, Dword, *const c_void, Dword) -> i32;
+
+    unsafe fn resolve_dwm_set_attr() -> Option<DwmSetAttrFn> {
+        let mut dwmapi = GetModuleHandleA(b"dwmapi.dll\0".as_ptr().cast());
+        if dwmapi.is_null() {
+            dwmapi = LoadLibraryA(b"dwmapi.dll\0".as_ptr().cast());
+        }
+        if dwmapi.is_null() {
+            return None;
+        }
+        let proc = GetProcAddress(dwmapi, b"DwmSetWindowAttribute\0".as_ptr().cast());
+        if proc.is_null() {
+            return None;
+        }
+        Some(std::mem::transmute::<*const c_void, DwmSetAttrFn>(proc))
+    }
+
+    /// Cloaks or uncloaks `hwnd_val` via DWM (`DWMWA_CLOAK`, attribute 13) so Windows skips
+    /// compositing unpainted/resizing frames while `WS_VISIBLE` and OpenGL painting remain active.
+    pub fn set_window_cloaked(hwnd_val: isize, cloaked: bool) {
+        if hwnd_val == 0 {
+            return;
+        }
+        unsafe {
+            let hwnd = hwnd_val as Hwnd;
+            if IsWindow(hwnd) == 0 {
+                return;
+            }
+            if let Some(set_attr) = resolve_dwm_set_attr() {
+                let val: Bool = if cloaked { 1 } else { 0 };
+                let _ = set_attr(
+                    hwnd,
+                    13,
+                    (&val as *const Bool).cast(),
+                    std::mem::size_of::<Bool>() as Dword,
+                );
+            }
         }
     }
 
@@ -462,19 +508,9 @@ mod imp {
             if IsWindow(hwnd) == 0 {
                 return;
             }
-            let mut dwmapi = GetModuleHandleA(b"dwmapi.dll\0".as_ptr().cast());
-            if dwmapi.is_null() {
-                dwmapi = LoadLibraryA(b"dwmapi.dll\0".as_ptr().cast());
-            }
-            if dwmapi.is_null() {
+            let Some(set_attr) = resolve_dwm_set_attr() else {
                 return;
-            }
-            let proc = GetProcAddress(dwmapi, b"DwmSetWindowAttribute\0".as_ptr().cast());
-            if proc.is_null() {
-                return;
-            }
-            let set_attr: extern "system" fn(Hwnd, Dword, *const c_void, Dword) -> i32 =
-                std::mem::transmute(proc);
+            };
 
             let use_dark: Bool = if dark { 1 } else { 0 };
             // DWMWA_USE_IMMERSIVE_DARK_MODE (20, and 19 on earlier Win10 builds)
@@ -499,6 +535,60 @@ mod imp {
                 std::mem::size_of::<u32>() as Dword,
             );
         }
+    }
+
+    pub fn hide_hwnd(hwnd_val: isize) {
+        if hwnd_val == 0 {
+            return;
+        }
+        unsafe {
+            let hwnd = hwnd_val as Hwnd;
+            if IsWindow(hwnd) != 0 {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+    }
+
+    /// Cloaks a currently-hidden popup HWND, moves it onto `terminal_hwnd`'s monitor so the
+    /// taskbar icon binds directly to that monitor, and wakes it via `SW_SHOWNA` so `WM_PAINT`
+    /// & OpenGL buffer swaps complete invisibly before `set_window_cloaked(false)` reveals it.
+    pub fn prepare_and_wake_popup_async(
+        hwnd_val: isize,
+        terminal_hwnd: isize,
+        logical_size: [f32; 2],
+    ) {
+        if hwnd_val == 0 {
+            return;
+        }
+        unsafe {
+            let hwnd = hwnd_val as Hwnd;
+            if IsWindow(hwnd) == 0 {
+                return;
+            }
+            set_window_cloaked(hwnd_val, true);
+            if let Some((work, anchor, scale)) = resolve_target_rects(terminal_hwnd) {
+                let win_w = (logical_size[0] * scale).round() as i32;
+                let win_h = (logical_size[1] * scale).round() as i32;
+                let (x, y) = centered_physical_origin(work, anchor, win_w, win_h);
+                let _ = SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    x,
+                    y,
+                    0,
+                    0,
+                    SWP_ASYNCWINDOWPOS | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            let _ = ShowWindowAsync(hwnd, SW_SHOWNA);
+        }
+    }
+
+    pub fn is_foreground_hwnd(hwnd_val: isize) -> bool {
+        if hwnd_val == 0 {
+            return false;
+        }
+        unsafe { GetForegroundWindow() == (hwnd_val as Hwnd) }
     }
 
     pub fn allow_set_foreground() {
@@ -955,6 +1045,17 @@ mod imp {
     ) {
     }
     pub fn apply_dwm_window_theme(_popup_hwnd: isize, _dark: bool) {}
+    pub fn set_window_cloaked(_hwnd_val: isize, _cloaked: bool) {}
+    pub fn hide_hwnd(_hwnd_val: isize) {}
+    pub fn prepare_and_wake_popup_async(
+        _hwnd_val: isize,
+        _terminal_hwnd: isize,
+        _logical_size: [f32; 2],
+    ) {
+    }
+    pub fn is_foreground_hwnd(_hwnd_val: isize) -> bool {
+        false
+    }
     pub fn allow_set_foreground() {}
     pub fn allow_set_foreground_pid(_pid: u32) {}
     pub fn restore_focus_hwnd(_hwnd_val: isize) {}
@@ -971,8 +1072,8 @@ pub use imp::{
     allow_set_foreground, allow_set_foreground_pid, apply_dwm_window_theme, capture_terminal_hwnd,
     center_hwnd_on_target_monitor, current_parent_pid, current_thread_popup_hwnd,
     diagnose_port_open_failure, discover_zero_serial_processes, force_foreground_hwnd,
-    has_live_console, initial_logical_position, install_console_ctrl_handler,
-    is_console_close_requested, is_dos_device_present, is_pid_alive, is_zero_serial_pid,
-    primary_screen_size, restore_focus_hwnd, terminate_zero_serial_pid, ChildJobGuard,
-    ImeDisableGuard,
+    has_live_console, hide_hwnd, initial_logical_position, install_console_ctrl_handler,
+    is_console_close_requested, is_dos_device_present, is_foreground_hwnd, is_pid_alive,
+    is_zero_serial_pid, prepare_and_wake_popup_async, primary_screen_size, restore_focus_hwnd,
+    set_window_cloaked, terminate_zero_serial_pid, ChildJobGuard, ImeDisableGuard,
 };
