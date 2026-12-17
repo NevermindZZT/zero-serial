@@ -4,7 +4,7 @@ use crate::rx_store::RxStore;
 use anyhow::{bail, Context, Result};
 use bytes::Bytes;
 use chrono::Utc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
@@ -23,8 +23,10 @@ pub struct Session {
     tx: mpsc::Sender<TxRequest>,
     batch_tx_lock: tokio::sync::Mutex<()>,
     stop: watch::Sender<bool>,
+    manual_stop: AtomicBool,
     closed_rx: tokio::sync::Mutex<mpsc::Receiver<()>>,
     state: RwLock<String>,
+    last_error: RwLock<Option<String>>,
     rx_total: AtomicU64,
     tx_total: AtomicU64,
     log: Option<LogHandle>,
@@ -64,8 +66,10 @@ impl Session {
             tx,
             batch_tx_lock: tokio::sync::Mutex::new(()),
             stop,
+            manual_stop: AtomicBool::new(false),
             closed_rx: tokio::sync::Mutex::new(closed_rx),
             state: RwLock::new("connected".to_string()),
+            last_error: RwLock::new(None),
             rx_total: AtomicU64::new(0),
             tx_total: AtomicU64::new(0),
             log,
@@ -183,8 +187,25 @@ impl Session {
     }
 
     pub fn stop(&self) {
+        self.manual_stop.store(true, Ordering::Release);
         let _ = self.stop.send(true);
         self.set_state("disconnected");
+    }
+
+    pub fn was_manual_stop(&self) -> bool {
+        self.manual_stop.load(Ordering::Acquire)
+    }
+
+    pub fn last_error(&self) -> Option<String> {
+        self.last_error.read().ok().and_then(|guard| guard.clone())
+    }
+
+    pub fn record_error_if_empty(&self, reason: &str) {
+        if let Ok(mut guard) = self.last_error.write() {
+            if guard.is_none() {
+                *guard = Some(reason.to_string());
+            }
+        }
     }
 
     pub async fn stop_and_wait(&self, timeout_dur: std::time::Duration) {
@@ -246,6 +267,38 @@ impl Session {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_dummy(id: impl Into<String>, profile: SerialProfile) -> Arc<Self> {
+        let (tx, _rx) = mpsc::channel(8);
+        let (stop, _stop_rx) = watch::channel(false);
+        let (_closed_tx, closed_rx) = mpsc::channel(1);
+        let (events, _) = broadcast::channel(16);
+        Arc::new(Self {
+            id: id.into(),
+            profile,
+            rx: Mutex::new(RxStore::new(1024)),
+            events,
+            tx,
+            batch_tx_lock: tokio::sync::Mutex::new(()),
+            stop,
+            manual_stop: AtomicBool::new(false),
+            closed_rx: tokio::sync::Mutex::new(closed_rx),
+            state: RwLock::new("connected".to_string()),
+            last_error: RwLock::new(None),
+            rx_total: AtomicU64::new(0),
+            tx_total: AtomicU64::new(0),
+            log: None,
+            started_at: Utc::now().to_rfc3339(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn simulate_unexpected_drop(&self, reason: &str) {
+        self.set_state("error");
+        self.record_error_if_empty(reason);
+        let _ = self.stop.send(true);
+    }
+
     fn set_state(&self, state: &str) {
         if let Ok(mut current) = self.state.write() {
             *current = state.to_string();
@@ -272,15 +325,21 @@ fn spawn_reader(
             };
             match read {
                 Ok(0) => {
-                    session.set_state("disconnected");
+                    if !session.was_manual_stop() {
+                        session.set_state("disconnected");
+                        session.record_error_if_empty("serial port closed unexpectedly (EOF)");
+                    }
                     break;
                 }
                 Ok(length) => {
                     session.publish_rx(Bytes::copy_from_slice(&buffer[..length]));
                 }
                 Err(error) => {
-                    tracing::error!(session = %session.id, %error, "serial RX failed");
-                    session.set_state("error");
+                    if !session.was_manual_stop() {
+                        tracing::error!(session = %session.id, %error, "serial RX failed");
+                        session.set_state("error");
+                        session.record_error_if_empty(&format!("serial RX error: {error}"));
+                    }
                     break;
                 }
             }
@@ -311,8 +370,11 @@ fn spawn_writer(
             if let Err(error) = writer.write_all(&request.data).await {
                 let message = error.to_string();
                 let _ = request.ack.send(Err(message.clone()));
-                tracing::error!(session = %session.id, error = %message, "serial TX failed");
-                session.set_state("error");
+                if !session.was_manual_stop() {
+                    tracing::error!(session = %session.id, error = %message, "serial TX failed");
+                    session.set_state("error");
+                    session.record_error_if_empty(&format!("serial TX error: {message}"));
+                }
                 let _ = session.stop.send(true);
                 break;
             }

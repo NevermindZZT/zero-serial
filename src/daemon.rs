@@ -31,9 +31,14 @@ pub enum DaemonEvent {
         port: String,
         baudrate: u32,
         highlight_preset: Option<String>,
+        profile: SerialProfile,
     },
     SessionDisconnected {
         session: String,
+        unexpected: bool,
+        reason: Option<String>,
+        port: Option<String>,
+        profile_name: Option<String>,
     },
     ConfigUpdated,
     ShowPanel {
@@ -41,6 +46,7 @@ pub enum DaemonEvent {
         terminal_hwnd: isize,
     },
     Notice {
+        session: Option<String>,
         text: String,
     },
 }
@@ -50,6 +56,7 @@ pub struct Daemon {
     config: Arc<RwLock<Config>>,
     config_path: Option<PathBuf>,
     sessions: Arc<RwLock<HashMap<String, Arc<Session>>>>,
+    session_aliases: Arc<RwLock<HashMap<String, String>>>,
     reservations: Arc<Mutex<HashSet<String>>>,
     runtime: Arc<RwLock<Option<RuntimeInfo>>>,
     live_token: Arc<RwLock<String>>,
@@ -73,6 +80,7 @@ impl Daemon {
             config: Arc::new(RwLock::new(config)),
             config_path,
             sessions: Arc::new(RwLock::new(HashMap::new())),
+            session_aliases: Arc::new(RwLock::new(HashMap::new())),
             reservations: Arc::new(Mutex::new(HashSet::new())),
             runtime: Arc::new(RwLock::new(None)),
             live_token: Arc::new(RwLock::new(initial_token)),
@@ -106,7 +114,97 @@ impl Daemon {
     }
 
     pub fn notify(&self, text: impl Into<String>) {
-        let _ = self.events.send(DaemonEvent::Notice { text: text.into() });
+        let _ = self.events.send(DaemonEvent::Notice {
+            session: None,
+            text: text.into(),
+        });
+    }
+
+    pub fn notify_session(&self, session: impl Into<String>, text: impl Into<String>) {
+        let _ = self.events.send(DaemonEvent::Notice {
+            session: Some(session.into()),
+            text: text.into(),
+        });
+    }
+
+    pub async fn resolve_session_id(&self, requested: &str) -> String {
+        if self.sessions.read().await.contains_key(requested) {
+            return requested.to_string();
+        }
+        self.session_aliases
+            .read()
+            .await
+            .get(requested)
+            .cloned()
+            .unwrap_or_else(|| requested.to_string())
+    }
+
+    pub async fn register_session_alias(&self, alias: &str, target: &str) {
+        if alias == target || alias.trim().is_empty() {
+            return;
+        }
+        self.session_aliases
+            .write()
+            .await
+            .insert(alias.to_string(), target.to_string());
+    }
+
+    pub async fn detach_alias(&self, alias: &str) -> Option<String> {
+        if self.sessions.read().await.contains_key(alias) {
+            return None;
+        }
+        self.session_aliases.write().await.remove(alias)
+    }
+
+    pub async fn find_connected_session_by_port(
+        &self,
+        port: &str,
+    ) -> Option<(String, SerialProfile, SessionStatus)> {
+        let target = port.trim();
+        if target.is_empty() {
+            return None;
+        }
+        let sessions = self.sessions.read().await;
+        let mut matches: Vec<_> = sessions
+            .iter()
+            .filter(|(_, s)| {
+                s.state() == "connected" && s.profile().port.eq_ignore_ascii_case(target)
+            })
+            .map(|(id, s)| (id.clone(), s.profile().clone(), s.status()))
+            .collect();
+        matches.sort_by(|(a, _, _), (b, _, _)| {
+            (a != DEFAULT_SESSION, a.as_str()).cmp(&(b != DEFAULT_SESSION, b.as_str()))
+        });
+        matches.into_iter().next()
+    }
+
+    pub async fn find_connected_session(
+        &self,
+        session_id: &str,
+    ) -> Option<(String, SerialProfile, SessionStatus)> {
+        let resolved = self.resolve_session_id(session_id).await;
+        let sessions = self.sessions.read().await;
+        let s = sessions.get(&resolved)?;
+        if s.state() == "connected" {
+            Some((resolved, s.profile().clone(), s.status()))
+        } else {
+            None
+        }
+    }
+
+    pub async fn find_any_connected_session(
+        &self,
+    ) -> Option<(String, SerialProfile, SessionStatus)> {
+        let sessions = self.sessions.read().await;
+        let mut connected: Vec<_> = sessions
+            .iter()
+            .filter(|(_, s)| s.state() == "connected")
+            .map(|(id, s)| (id.clone(), s.profile().clone(), s.status()))
+            .collect();
+        connected.sort_by(|(a, _, _), (b, _, _)| {
+            (a != DEFAULT_SESSION, a.as_str()).cmp(&(b != DEFAULT_SESSION, b.as_str()))
+        });
+        connected.into_iter().next()
     }
 
     pub fn live_token_store(&self) -> Arc<RwLock<String>> {
@@ -234,7 +332,24 @@ impl Daemon {
     pub async fn connect(
         &self,
         session_id: Option<String>,
+        profile: SerialProfile,
+    ) -> Result<SessionStatus> {
+        self.connect_with_policy(session_id, profile, true).await
+    }
+
+    pub async fn connect_preserving_live_peers(
+        &self,
+        session_id: Option<String>,
+        profile: SerialProfile,
+    ) -> Result<SessionStatus> {
+        self.connect_with_policy(session_id, profile, false).await
+    }
+
+    async fn connect_with_policy(
+        &self,
+        session_id: Option<String>,
         mut profile: SerialProfile,
+        release_live_peers: bool,
     ) -> Result<SessionStatus> {
         let id = session_id
             .filter(|value| !value.trim().is_empty())
@@ -266,13 +381,21 @@ impl Daemon {
 
         let cfg = self.config_snapshot().await;
         if cfg.service.auto_release_port_conflict {
-            let release = crate::instance::release_port_holders(&profile.port, true).await;
+            let release = crate::instance::release_port_holders_with_policy(
+                &profile.port,
+                true,
+                release_live_peers,
+            )
+            .await;
             if release.total_released() > 0 {
-                self.notify(format!(
-                    "Released {} from {} leftover/existing instance(s)",
-                    release.port,
-                    release.total_released()
-                ));
+                self.notify_session(
+                    &id,
+                    format!(
+                        "Released {} from {} leftover/existing instance(s)",
+                        release.port,
+                        release.total_released()
+                    ),
+                );
             }
         }
         let log_dir = cfg.effective_log_dir();
@@ -284,9 +407,10 @@ impl Daemon {
         let port_copy = profile.port.clone();
         let baud_copy = profile.baudrate;
         let highlight_preset_copy = match cfg.profile(&profile.name) {
-            Some(saved_prof) => saved_prof.highlight_preset,
+            Some(saved_prof) => saved_prof.highlight_preset.clone(),
             None => profile.highlight_preset.clone(),
         };
+        let profile_event_copy = profile.clone();
         let opened = Session::open(
             id.clone(),
             profile,
@@ -316,28 +440,133 @@ impl Daemon {
         if let Some(old) = sessions.remove(&id) {
             old.stop();
         }
-        sessions.insert(id.clone(), session);
+        sessions.insert(id.clone(), session.clone());
         drop(sessions);
+        self.session_aliases.write().await.remove(&id);
         self.reservations.lock().await.remove(&id);
         crate::instance::update_current_port(
             Some(port_copy.clone()),
             Some(profile_name_copy.clone()),
             Some(baud_copy),
         );
+
+        let daemon_watch = self.clone();
+        let watched_id = id.clone();
+        let watched_session = session.clone();
+        let mut stop_rx = watched_session.subscribe_stop();
+        tokio::spawn(async move {
+            loop {
+                if *stop_rx.borrow() {
+                    break;
+                }
+                if stop_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            if watched_session.was_manual_stop() {
+                return;
+            }
+            daemon_watch
+                .handle_unexpected_session_exit(&watched_id, &watched_session)
+                .await;
+        });
+
         let _ = self.events.send(DaemonEvent::SessionConnected {
             session: id,
             profile_name: profile_name_copy,
             port: port_copy,
             baudrate: baud_copy,
             highlight_preset: highlight_preset_copy,
+            profile: profile_event_copy,
         });
         Ok(status)
     }
 
+    #[cfg(test)]
+    pub(crate) async fn insert_test_session(&self, session: Arc<Session>) {
+        let id = session.id().to_string();
+        self.sessions
+            .write()
+            .await
+            .insert(id.clone(), session.clone());
+        let daemon_watch = self.clone();
+        let watched_id = id;
+        let mut stop_rx = session.subscribe_stop();
+        tokio::spawn(async move {
+            loop {
+                if *stop_rx.borrow() {
+                    break;
+                }
+                if stop_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            if session.was_manual_stop() {
+                return;
+            }
+            daemon_watch
+                .handle_unexpected_session_exit(&watched_id, &session)
+                .await;
+        });
+    }
+
+    async fn handle_unexpected_session_exit(&self, session_id: &str, exited: &Arc<Session>) {
+        let (removed, next_active) = {
+            let mut guard = self.sessions.write().await;
+            let matches = guard
+                .get(session_id)
+                .is_some_and(|current| Arc::ptr_eq(current, exited));
+            if !matches {
+                return;
+            }
+            let removed = guard.remove(session_id);
+            let next = guard
+                .values()
+                .find(|s| s.state() == "connected")
+                .map(|s| s.profile().clone());
+            (removed, next)
+        };
+
+        let Some(removed) = removed else {
+            return;
+        };
+        self.purge_aliases_targeting(session_id).await;
+        let _ = removed.flush_log().await;
+        match next_active {
+            Some(prof) => crate::instance::update_current_port(
+                Some(prof.port),
+                Some(prof.name),
+                Some(prof.baudrate),
+            ),
+            None => crate::instance::update_current_port(None, None, None),
+        }
+        let prof = removed.profile();
+        let reason = removed
+            .last_error()
+            .unwrap_or_else(|| "serial port disconnected unexpectedly".to_string());
+        let _ = self.events.send(DaemonEvent::SessionDisconnected {
+            session: session_id.to_string(),
+            unexpected: true,
+            reason: Some(reason),
+            port: Some(prof.port.clone()),
+            profile_name: Some(prof.name.clone()),
+        });
+    }
+
+    async fn purge_aliases_targeting(&self, target: &str) {
+        self.session_aliases
+            .write()
+            .await
+            .retain(|_, v| v != target);
+    }
+
     pub async fn disconnect(&self, session_id: &str) -> Result<()> {
+        let resolved = self.resolve_session_id(session_id).await;
         let (session, next_active) = {
             let mut guard = self.sessions.write().await;
-            let removed = guard.remove(session_id);
+            let removed = guard.remove(&resolved);
             let next = guard
                 .values()
                 .find(|s| s.state() == "connected")
@@ -346,6 +575,7 @@ impl Daemon {
         };
         if let Some(session) = session {
             session.stop_and_wait(Duration::from_millis(600)).await;
+            self.purge_aliases_targeting(&resolved).await;
             match next_active {
                 Some(prof) => crate::instance::update_current_port(
                     Some(prof.port),
@@ -354,8 +584,13 @@ impl Daemon {
                 ),
                 None => crate::instance::update_current_port(None, None, None),
             }
+            let prof = session.profile();
             let _ = self.events.send(DaemonEvent::SessionDisconnected {
-                session: session_id.to_string(),
+                session: resolved,
+                unexpected: false,
+                reason: None,
+                port: Some(prof.port.clone()),
+                profile_name: Some(prof.name.clone()),
             });
             return Ok(());
         }
@@ -363,10 +598,11 @@ impl Daemon {
     }
 
     pub async fn session(&self, session_id: &str) -> Result<Arc<Session>> {
+        let resolved = self.resolve_session_id(session_id).await;
         self.sessions
             .read()
             .await
-            .get(session_id)
+            .get(&resolved)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("session not found: {session_id}"))
     }
@@ -405,12 +641,16 @@ impl Daemon {
         if !wait && line_count > 1 && delay_ms > 0 {
             let cmd_name = command.name.clone();
             let daemon = self.clone();
+            let notice_sess = session.id().to_string();
             tokio::spawn(async move {
                 if let Err(err) = session
                     .send_frames(frames, Duration::from_millis(delay_ms))
                     .await
                 {
-                    daemon.notify(format!("Quick command '{cmd_name}' failed: {err}"));
+                    daemon.notify_session(
+                        notice_sess,
+                        format!("Quick command '{cmd_name}' failed: {err}"),
+                    );
                 }
             });
             return Ok(QuickCommandExecution {
@@ -522,9 +762,11 @@ fn list_ports_sync() -> Result<Vec<PortInfo>> {
 
 #[cfg(test)]
 mod tests {
-    use super::Daemon;
+    use super::{Daemon, DaemonEvent};
     use crate::config::Config;
     use crate::model::{QuickCommand, SerialProfile};
+    use crate::session::Session;
+    use std::time::Duration;
 
     #[tokio::test]
     async fn daemon_updates_and_persists_config() {
@@ -554,5 +796,45 @@ mod tests {
         assert_eq!(reloaded.profiles[0].name, "uart0");
         assert_eq!(reloaded.quick_commands.len(), 1);
         assert_eq!(reloaded.quick_commands[0].name, "ver");
+    }
+
+    #[tokio::test]
+    async fn unexpected_session_drop_emits_error_disconnect_and_cleans_session() {
+        let daemon = Daemon::with_config_path(Config::default(), None);
+        let mut rx = daemon.subscribe_events();
+        let sess = Session::test_dummy(
+            "local",
+            SerialProfile {
+                name: "COM8-debug".to_string(),
+                port: "COM8".to_string(),
+                baudrate: 921600,
+                ..Default::default()
+            },
+        );
+        daemon.insert_test_session(sess.clone()).await;
+
+        sess.simulate_unexpected_drop("serial RX error: device unplugged");
+        let ev = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match ev {
+            DaemonEvent::SessionDisconnected {
+                session,
+                unexpected,
+                reason,
+                port,
+                ..
+            } => {
+                assert_eq!(session, "local");
+                assert!(unexpected);
+                assert_eq!(port.as_deref(), Some("COM8"));
+                assert!(reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("device unplugged")));
+            }
+            other => panic!("unexpected daemon event: {other:?}"),
+        }
+        assert!(daemon.session("local").await.is_err());
     }
 }

@@ -1,28 +1,51 @@
 use crate::daemon::Daemon;
-use crate::ipc::{decode_verbatim_or_hex, escape_newline, unescape_text};
+use crate::instance::{self, InstanceInfo};
+use crate::ipc::{self, decode_verbatim_or_hex, escape_newline, unescape_text};
 use crate::logging;
-use crate::model::SerialProfile;
+use crate::model::{IpcEndpoint, SerialProfile, SessionStatus, DEFAULT_SESSION};
 use anyhow::{bail, Context, Result};
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
+use base64::Engine;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::{oneshot, RwLock};
+use tokio::time::{timeout, Duration};
 
 const DEFAULT_MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 const SUPPORTED_MCP_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2024-11-05", "2025-11-25"];
 
 #[derive(Clone)]
+struct RemoteSessionTarget {
+    endpoint: IpcEndpoint,
+    session: String,
+    port: String,
+    pid: u32,
+}
+
+#[derive(Clone)]
 struct McpState {
     daemon: Daemon,
     token: Arc<RwLock<String>>,
+    remote_sessions: Arc<RwLock<HashMap<String, RemoteSessionTarget>>>,
+}
+
+impl McpState {
+    fn new(daemon: Daemon, token: Arc<RwLock<String>>) -> Self {
+        Self {
+            daemon,
+            token,
+            remote_sessions: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
 }
 
 pub struct McpServer {
@@ -47,10 +70,7 @@ impl McpServer {
         let address = listener.local_addr()?;
         let live_token = daemon.live_token_store();
         *live_token.write().await = token;
-        let state = McpState {
-            daemon,
-            token: live_token,
-        };
+        let state = McpState::new(daemon, live_token);
         let app = Router::new()
             .route("/mcp", post(handle_mcp).get(handle_get))
             .with_state(state);
@@ -138,7 +158,7 @@ async fn handle_mcp(
         })),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({"tools": tool_definitions()})),
-        "tools/call" => match call_tool(&state.daemon, request.params).await {
+        "tools/call" => match call_tool(&state, request.params).await {
             Ok(value) => Ok(tool_result(value, false)),
             Err(error) => Ok(tool_result(json!({"error": format!("{error:#}")}), true)),
         },
@@ -170,7 +190,201 @@ fn request_protocol_version(headers: &HeaderMap) -> Result<String> {
     Ok(version.to_string())
 }
 
-async fn call_tool(daemon: &Daemon, params: Option<Value>) -> Result<Value> {
+enum SessionTarget {
+    Local(String),
+    Remote(RemoteSessionTarget),
+}
+
+fn live_port_peers() -> Vec<InstanceInfo> {
+    instance::list_active_instances()
+        .into_iter()
+        .filter(|inst| !inst.is_self && !inst.orphan && inst.port.is_some() && inst.ipc.is_some())
+        .collect()
+}
+
+fn find_peer_by_port(port: &str) -> Option<RemoteSessionTarget> {
+    let target = port.trim();
+    if target.is_empty() {
+        return None;
+    }
+    live_port_peers().into_iter().find_map(|inst| {
+        let port_name = inst.port.clone()?;
+        let endpoint = inst.ipc.clone()?;
+        if port_name.eq_ignore_ascii_case(target) {
+            Some(RemoteSessionTarget {
+                endpoint,
+                session: if inst.session.trim().is_empty() {
+                    DEFAULT_SESSION.to_string()
+                } else {
+                    inst.session
+                },
+                port: port_name,
+                pid: inst.pid,
+            })
+        } else {
+            None
+        }
+    })
+}
+
+fn parse_peer_session_spec(spec: &str) -> Option<(u32, String)> {
+    let rest = spec.strip_prefix("peer:")?;
+    let (pid_str, sess) = rest.split_once(':')?;
+    let pid = pid_str.parse::<u32>().ok()?;
+    let sess_name = if sess.trim().is_empty() {
+        DEFAULT_SESSION.to_string()
+    } else {
+        sess.to_string()
+    };
+    Some((pid, sess_name))
+}
+
+async fn resolve_target(state: &McpState, requested: &str) -> Result<SessionTarget> {
+    if state.daemon.session(requested).await.is_ok() {
+        return Ok(SessionTarget::Local(requested.to_string()));
+    }
+    if let Some(remote) = state.remote_sessions.read().await.get(requested).cloned() {
+        let mut req = ipc::request_with_defaults("ping");
+        req.session = Some(remote.session.clone());
+        if timeout(
+            Duration::from_millis(300),
+            ipc::request(&remote.endpoint, req),
+        )
+        .await
+        .is_ok_and(|res| res.is_ok())
+        {
+            return Ok(SessionTarget::Remote(remote));
+        }
+        state.remote_sessions.write().await.remove(requested);
+    }
+    if let Some((pid, sess)) = parse_peer_session_spec(requested) {
+        if let Some(inst) = instance::list_active_instances()
+            .into_iter()
+            .find(|i| !i.is_self && !i.orphan && i.pid == pid && i.ipc.is_some())
+        {
+            return Ok(SessionTarget::Remote(RemoteSessionTarget {
+                endpoint: inst.ipc.expect("checked is_some"),
+                session: sess,
+                port: inst.port.unwrap_or_default(),
+                pid: inst.pid,
+            }));
+        }
+    }
+    if requested == DEFAULT_SESSION {
+        let peers = live_port_peers();
+        if peers.len() == 1 {
+            let inst = peers.into_iter().next().expect("len == 1");
+            return Ok(SessionTarget::Remote(RemoteSessionTarget {
+                endpoint: inst.ipc.expect("checked is_some"),
+                session: if inst.session.trim().is_empty() {
+                    DEFAULT_SESSION.to_string()
+                } else {
+                    inst.session
+                },
+                port: inst.port.unwrap_or_default(),
+                pid: inst.pid,
+            }));
+        }
+    }
+    bail!("session not found: {requested}");
+}
+
+async fn fetch_remote_status(target: &RemoteSessionTarget) -> Result<Value> {
+    let mut req = ipc::request_with_defaults("status");
+    req.session = Some(target.session.clone());
+    timeout(
+        Duration::from_millis(600),
+        ipc::request(&target.endpoint, req),
+    )
+    .await
+    .context("peer status timed out")?
+}
+
+async fn fetch_remote_profile(target: &RemoteSessionTarget) -> Option<SerialProfile> {
+    let mut req = ipc::request_with_defaults("session_profile");
+    req.session = Some(target.session.clone());
+    let val = timeout(
+        Duration::from_millis(400),
+        ipc::request(&target.endpoint, req),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    serde_json::from_value(val).ok()
+}
+
+fn reused_session_value(
+    status: &SessionStatus,
+    profile: &SerialProfile,
+    shared_note: String,
+    baudrate_note: Option<String>,
+) -> Result<Value> {
+    let mut val = serde_json::to_value(status)?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("profile".to_string(), json!(profile.name));
+        obj.insert(
+            "newline".to_string(),
+            json!(escape_newline(&profile.newline)),
+        );
+        obj.insert("reused".to_string(), json!(true));
+        obj.insert("shared".to_string(), json!(true));
+        obj.insert("note".to_string(), json!(shared_note));
+        if let Some(bn) = baudrate_note {
+            obj.insert("baudrate_note".to_string(), json!(bn));
+        }
+    }
+    Ok(val)
+}
+
+async fn attach_remote_peer(
+    state: &McpState,
+    requested_session: &str,
+    target: RemoteSessionTarget,
+) -> Result<Value> {
+    let mut status_val = fetch_remote_status(&target).await?;
+    let remote_prof = fetch_remote_profile(&target).await;
+    state
+        .remote_sessions
+        .write()
+        .await
+        .insert(requested_session.to_string(), target.clone());
+    if let Some(obj) = status_val.as_object_mut() {
+        obj.insert("session".to_string(), json!(requested_session));
+        obj.insert("reused".to_string(), json!(true));
+        obj.insert("shared".to_string(), json!(true));
+        obj.insert("peer_pid".to_string(), json!(target.pid));
+        obj.insert("peer_session".to_string(), json!(target.session));
+        if let Some(prof) = remote_prof {
+            obj.insert("profile".to_string(), json!(prof.name));
+            obj.insert("newline".to_string(), json!(escape_newline(&prof.newline)));
+        }
+        obj.insert(
+            "note".to_string(),
+            json!(format!(
+                "Sharing already-open {} held by zero-serial PID {}; terminal and MCP share live RX/TX without reopening.",
+                target.port, target.pid
+            )),
+        );
+    }
+    Ok(status_val)
+}
+
+async fn allocate_port_session_id(daemon: &Daemon, port: &str) -> String {
+    let base = format!("mcp-{}", port.trim().to_ascii_lowercase());
+    if daemon.find_connected_session(&base).await.is_none() {
+        return base;
+    }
+    for n in 2..=99 {
+        let candidate = format!("{base}-{n}");
+        if daemon.find_connected_session(&candidate).await.is_none() {
+            return candidate;
+        }
+    }
+    format!("{base}-{}", uuid::Uuid::new_v4().simple())
+}
+
+async fn call_tool(state: &McpState, params: Option<Value>) -> Result<Value> {
+    let daemon = &state.daemon;
     let params = params.unwrap_or_else(|| json!({}));
     let name = params
         .get("name")
@@ -180,19 +394,173 @@ async fn call_tool(daemon: &Daemon, params: Option<Value>) -> Result<Value> {
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| json!({}));
-    let session = string_arg(&args, "session").unwrap_or_else(|| "local".to_string());
+    let session_arg = string_arg(&args, "session").filter(|s| !s.trim().is_empty());
+    let session = session_arg
+        .clone()
+        .unwrap_or_else(|| DEFAULT_SESSION.to_string());
 
     match name {
         "list_ports" => Ok(json!({"ports": daemon.list_ports().await?})),
-        "list_sessions" => Ok(json!({"sessions": daemon.list_sessions().await})),
-        "get_status" => Ok(serde_json::to_value(daemon.status(&session).await?)?),
+        "list_sessions" => {
+            let mut entries: Vec<Value> = Vec::new();
+            for st in daemon.list_sessions().await {
+                let mut val = serde_json::to_value(&st)?;
+                if let Some(obj) = val.as_object_mut() {
+                    if st.state == "connected" {
+                        obj.insert("shared".to_string(), json!(true));
+                    }
+                }
+                entries.push(val);
+            }
+            for inst in live_port_peers() {
+                let Some(endpoint) = inst.ipc.clone() else {
+                    continue;
+                };
+                let peer_sess = if inst.session.trim().is_empty() {
+                    DEFAULT_SESSION.to_string()
+                } else {
+                    inst.session.clone()
+                };
+                let target = RemoteSessionTarget {
+                    endpoint,
+                    session: peer_sess.clone(),
+                    port: inst.port.clone().unwrap_or_default(),
+                    pid: inst.pid,
+                };
+                let mut val = fetch_remote_status(&target).await.unwrap_or_else(|_| {
+                    json!({
+                        "session": peer_sess,
+                        "state": "connected",
+                        "port": inst.port,
+                        "baudrate": inst.baudrate,
+                    })
+                });
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert(
+                        "session".to_string(),
+                        json!(format!("peer:{}:{}", inst.pid, peer_sess)),
+                    );
+                    obj.insert("peer_pid".to_string(), json!(inst.pid));
+                    obj.insert("shared".to_string(), json!(true));
+                    if let Some(prof) = &inst.profile {
+                        obj.insert("profile".to_string(), json!(prof));
+                    }
+                }
+                entries.push(val);
+            }
+            Ok(json!({"sessions": entries}))
+        }
+        "get_status" => match resolve_target(state, &session).await? {
+            SessionTarget::Local(id) => Ok(serde_json::to_value(daemon.status(&id).await?)?),
+            SessionTarget::Remote(target) => {
+                let mut val = fetch_remote_status(&target).await?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("session".to_string(), json!(session));
+                    obj.insert("shared".to_string(), json!(true));
+                    obj.insert("peer_pid".to_string(), json!(target.pid));
+                }
+                Ok(val)
+            }
+        },
         "connect" => {
+            let has_explicit_target =
+                string_arg(&args, "profile").is_some() || string_arg(&args, "port").is_some();
+            if !has_explicit_target {
+                if let Some((existing_id, existing_prof, status)) = daemon
+                    .find_connected_session(&session)
+                    .await
+                    .or(daemon.find_any_connected_session().await)
+                {
+                    if session_arg.is_some() && session != existing_id {
+                        daemon.register_session_alias(&session, &existing_id).await;
+                    }
+                    return reused_session_value(
+                        &status,
+                        &existing_prof,
+                        format!(
+                            "Reused existing active session '{existing_id}' on {}; terminal and MCP share live RX/TX.",
+                            existing_prof.port
+                        ),
+                        None,
+                    );
+                }
+                let peers = live_port_peers();
+                if peers.len() == 1 {
+                    let inst = peers.into_iter().next().expect("len == 1");
+                    let target = RemoteSessionTarget {
+                        endpoint: inst.ipc.expect("checked is_some"),
+                        session: if inst.session.trim().is_empty() {
+                            DEFAULT_SESSION.to_string()
+                        } else {
+                            inst.session
+                        },
+                        port: inst.port.unwrap_or_default(),
+                        pid: inst.pid,
+                    };
+                    return attach_remote_peer(state, &session, target).await;
+                }
+            }
+
             let profile = profile_from_args(daemon, &args).await?;
+            let requested_baudrate =
+                optional_u64_arg(&args, "baudrate")?.and_then(|v| u32::try_from(v).ok());
+
+            if let Some((existing_id, existing_prof, status)) =
+                daemon.find_connected_session_by_port(&profile.port).await
+            {
+                if session != existing_id {
+                    daemon.register_session_alias(&session, &existing_id).await;
+                }
+                let baud_note = requested_baudrate
+                    .filter(|b| *b != existing_prof.baudrate)
+                    .map(|req_b| {
+                        format!(
+                            "Kept existing connection at {} baud (requested {} ignored to avoid disrupting live terminal).",
+                            existing_prof.baudrate, req_b
+                        )
+                    });
+                return reused_session_value(
+                    &status,
+                    &existing_prof,
+                    format!(
+                        "Reused existing active session '{existing_id}' on {}; terminal and MCP share live RX/TX.",
+                        existing_prof.port
+                    ),
+                    baud_note,
+                );
+            }
+
+            if let Some(target) = find_peer_by_port(&profile.port) {
+                return attach_remote_peer(state, &session, target).await;
+            }
+
+            let target_session = if let Some((existing_id, existing_prof, _)) =
+                daemon.find_connected_session(&session).await
+            {
+                if session_arg.is_none() {
+                    allocate_port_session_id(daemon, &profile.port).await
+                } else {
+                    bail!(
+                        "session '{}' is already connected to {}; pass a different session name or omit 'session' to open {} without interrupting '{}'",
+                        existing_id,
+                        existing_prof.port,
+                        profile.port,
+                        existing_id
+                    );
+                }
+            } else {
+                session.clone()
+            };
+
             let port_copy = profile.port.clone();
             let profile_name = profile.name.clone();
             let nl_escaped = escape_newline(&profile.newline);
-            match daemon.connect(Some(session), profile).await {
+            match daemon
+                .connect_preserving_live_peers(Some(target_session), profile)
+                .await
+            {
                 Ok(status) => {
+                    state.remote_sessions.write().await.remove(&session);
                     let mut val = serde_json::to_value(status)?;
                     if let Some(obj) = val.as_object_mut() {
                         obj.insert("profile".to_string(), json!(profile_name));
@@ -205,7 +573,7 @@ async fn call_tool(daemon: &Daemon, params: Option<Value>) -> Result<Value> {
                     if msg.to_ascii_lowercase().contains("access denied")
                         || msg.to_ascii_lowercase().contains("busy")
                     {
-                        let holders: Vec<u32> = crate::instance::list_active_instances()
+                        let holders: Vec<u32> = instance::list_active_instances()
                             .into_iter()
                             .filter(|i| {
                                 !i.is_self
@@ -224,6 +592,21 @@ async fn call_tool(daemon: &Daemon, params: Option<Value>) -> Result<Value> {
             }
         }
         "disconnect" => {
+            if let Some(remote) = state.remote_sessions.write().await.remove(&session) {
+                return Ok(json!({
+                    "disconnected": true,
+                    "detached_proxy": true,
+                    "shared_session_kept_open": remote.session,
+                    "port": remote.port
+                }));
+            }
+            if let Some(real_target) = daemon.detach_alias(&session).await {
+                return Ok(json!({
+                    "disconnected": true,
+                    "detached_alias": true,
+                    "shared_session_kept_open": real_target
+                }));
+            }
             daemon.disconnect(&session).await?;
             Ok(json!({"disconnected": true, "session": session}))
         }
@@ -231,28 +614,58 @@ async fn call_tool(daemon: &Daemon, params: Option<Value>) -> Result<Value> {
             let data = string_arg(&args, "data").unwrap_or_default();
             let hex_mode = bool_arg(&args, "hex_mode").unwrap_or(false);
             let explicit_newline = string_arg(&args, "newline");
-            let session_newline = daemon
-                .session(&session)
-                .await
-                .ok()
-                .map(|s| s.profile().newline.clone());
             let config = daemon.config_snapshot().await;
-            let effective_newline = resolve_send_newline(
-                &data,
-                hex_mode,
-                explicit_newline.as_deref(),
-                session_newline.as_deref(),
-                &config.serial.newline,
-            );
-            let mut payload = decode_verbatim_or_hex(&data, hex_mode, "")?;
-            payload.extend_from_slice(effective_newline.as_bytes());
-            let sent = daemon.send(&session, payload.into()).await?;
-            Ok(json!({
-                "sent_bytes": sent,
-                "session": session,
-                "hex_mode": hex_mode,
-                "newline": escape_newline(&effective_newline)
-            }))
+            match resolve_target(state, &session).await? {
+                SessionTarget::Local(id) => {
+                    let session_newline = daemon
+                        .session(&id)
+                        .await
+                        .ok()
+                        .map(|s| s.profile().newline.clone());
+                    let effective_newline = resolve_send_newline(
+                        &data,
+                        hex_mode,
+                        explicit_newline.as_deref(),
+                        session_newline.as_deref(),
+                        &config.serial.newline,
+                    );
+                    let mut payload = decode_verbatim_or_hex(&data, hex_mode, "")?;
+                    payload.extend_from_slice(effective_newline.as_bytes());
+                    let sent = daemon.send(&id, payload.into()).await?;
+                    Ok(json!({
+                        "sent_bytes": sent,
+                        "session": session,
+                        "hex_mode": hex_mode,
+                        "newline": escape_newline(&effective_newline)
+                    }))
+                }
+                SessionTarget::Remote(target) => {
+                    let remote_nl = fetch_remote_profile(&target).await.map(|p| p.newline);
+                    let effective_newline = resolve_send_newline(
+                        &data,
+                        hex_mode,
+                        explicit_newline.as_deref(),
+                        remote_nl.as_deref(),
+                        &config.serial.newline,
+                    );
+                    let mut payload = decode_verbatim_or_hex(&data, hex_mode, "")?;
+                    payload.extend_from_slice(effective_newline.as_bytes());
+                    let mut req = ipc::request_with_defaults("send");
+                    req.session = Some(target.session.clone());
+                    req.payload_b64 =
+                        Some(base64::engine::general_purpose::STANDARD.encode(&payload));
+                    let res = ipc::request(&target.endpoint, req).await?;
+                    let sent = res.get("sent_bytes").and_then(Value::as_u64).unwrap_or(0);
+                    Ok(json!({
+                        "sent_bytes": sent,
+                        "session": session,
+                        "hex_mode": hex_mode,
+                        "newline": escape_newline(&effective_newline),
+                        "shared": true,
+                        "peer_pid": target.pid
+                    }))
+                }
+            }
         }
         "read" => {
             let config = daemon.config_snapshot().await;
@@ -260,7 +673,18 @@ async fn call_tool(daemon: &Daemon, params: Option<Value>) -> Result<Value> {
             let max_bytes = optional_usize_arg(&args, "max_bytes")?
                 .unwrap_or(config.service.max_read_bytes)
                 .min(config.service.max_read_bytes);
-            let mut result = serde_json::to_value(daemon.read(&session, cursor, max_bytes).await?)?;
+            let mut result = match resolve_target(state, &session).await? {
+                SessionTarget::Local(id) => {
+                    serde_json::to_value(daemon.read(&id, cursor, max_bytes).await?)?
+                }
+                SessionTarget::Remote(target) => {
+                    let mut req = ipc::request_with_defaults("read");
+                    req.session = Some(target.session.clone());
+                    req.cursor = Some(cursor);
+                    req.max_bytes = Some(max_bytes);
+                    ipc::request(&target.endpoint, req).await?
+                }
+            };
             if string_arg(&args, "format").as_deref() == Some("text") {
                 if let Some(object) = result.as_object_mut() {
                     object.remove("hex");
@@ -280,41 +704,78 @@ async fn call_tool(daemon: &Daemon, params: Option<Value>) -> Result<Value> {
         "run_quick_cmd" => {
             let command_name =
                 string_arg(&args, "name").ok_or_else(|| anyhow::anyhow!("name is required"))?;
-            let exec = daemon
-                .execute_quick_cmd(&session, &command_name, true)
-                .await?;
-            Ok(serde_json::to_value(exec)?)
+            match resolve_target(state, &session).await? {
+                SessionTarget::Local(id) => {
+                    let exec = daemon.execute_quick_cmd(&id, &command_name, true).await?;
+                    Ok(serde_json::to_value(exec)?)
+                }
+                SessionTarget::Remote(target) => {
+                    let mut req = ipc::request_with_defaults("run_quick_cmd");
+                    req.session = Some(target.session.clone());
+                    req.name = Some(command_name);
+                    req.wait = true;
+                    ipc::request(&target.endpoint, req).await
+                }
+            }
         }
-        "log_path" => {
-            let session = daemon.session(&session).await?;
-            Ok(json!({"path": session.log_path()}))
-        }
+        "log_path" => match resolve_target(state, &session).await? {
+            SessionTarget::Local(id) => {
+                let sess = daemon.session(&id).await?;
+                Ok(json!({"path": sess.log_path()}))
+            }
+            SessionTarget::Remote(target) => {
+                let mut req = ipc::request_with_defaults("log_path");
+                req.session = Some(target.session);
+                ipc::request(&target.endpoint, req).await
+            }
+        },
         "read_log_tail" => {
-            let session = daemon.session(&session).await?;
-            session.flush_log().await?;
-            let path = session
-                .log_path()
-                .ok_or_else(|| anyhow::anyhow!("logging is disabled"))?;
             let lines = optional_usize_arg(&args, "lines")?.unwrap_or(50);
-            let entries = logging::read_tail(Path::new(&path), lines).await?;
-            Ok(json!({"path": path, "entries": entries}))
+            match resolve_target(state, &session).await? {
+                SessionTarget::Local(id) => {
+                    let sess = daemon.session(&id).await?;
+                    sess.flush_log().await?;
+                    let path = sess
+                        .log_path()
+                        .ok_or_else(|| anyhow::anyhow!("logging is disabled"))?;
+                    let entries = logging::read_tail(Path::new(&path), lines).await?;
+                    Ok(json!({"path": path, "entries": entries}))
+                }
+                SessionTarget::Remote(target) => {
+                    let mut req = ipc::request_with_defaults("read_log_tail");
+                    req.session = Some(target.session);
+                    req.max_bytes = Some(lines);
+                    ipc::request(&target.endpoint, req).await
+                }
+            }
         }
         "save_log" => {
-            let session = daemon.session(&session).await?;
-            session.flush_log().await?;
-            let source = session
-                .log_path()
-                .ok_or_else(|| anyhow::anyhow!("logging is disabled"))?;
-            if let Some(destination) = string_arg(&args, "path") {
-                if let Some(parent) = Path::new(&destination).parent() {
-                    if !parent.as_os_str().is_empty() {
-                        tokio::fs::create_dir_all(parent).await?;
+            let destination = string_arg(&args, "path");
+            match resolve_target(state, &session).await? {
+                SessionTarget::Local(id) => {
+                    let sess = daemon.session(&id).await?;
+                    sess.flush_log().await?;
+                    let source = sess
+                        .log_path()
+                        .ok_or_else(|| anyhow::anyhow!("logging is disabled"))?;
+                    if let Some(dest) = destination {
+                        if let Some(parent) = Path::new(&dest).parent() {
+                            if !parent.as_os_str().is_empty() {
+                                tokio::fs::create_dir_all(parent).await?;
+                            }
+                        }
+                        tokio::fs::copy(&source, &dest).await?;
+                        Ok(json!({"path": dest}))
+                    } else {
+                        Ok(json!({"path": source}))
                     }
                 }
-                tokio::fs::copy(&source, &destination).await?;
-                Ok(json!({"path": destination}))
-            } else {
-                Ok(json!({"path": source}))
+                SessionTarget::Remote(target) => {
+                    let mut req = ipc::request_with_defaults("save_log");
+                    req.session = Some(target.session);
+                    req.data = destination;
+                    ipc::request(&target.endpoint, req).await
+                }
             }
         }
         _ => bail!("unknown tool: {name}"),
@@ -473,17 +934,17 @@ fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "list_sessions",
-            "List active serial sessions",
+            "List active serial sessions (check this FIRST before `connect`! If an existing session such as 'local' or your target port is already connected, reuse it directly with `send`/`read`/`run_quick_cmd` without calling `connect` or `disconnect`, so the user's terminal and MCP share live RX/TX).",
             object_schema(&[], &[]),
         ),
         tool(
             "get_status",
-            "Get one session status",
+            "Get one session status (defaults to shared 'local' session)",
             object_schema(&[("session", "string")], &[]),
         ),
         tool(
             "connect",
-            "Open a serial session by saved profile or explicit port settings; reports detailed OS cause if busy/missing",
+            "Open a serial session by saved profile or explicit port settings. If the target port (or 'local' session when omitted) is ALREADY open in zero-serial, automatically reuses & shares that active session (`reused: true`) without reopening/disrupting the user's terminal; reports detailed OS cause if busy/missing.",
             object_schema(
                 &[
                     ("session", "string"),
@@ -502,7 +963,7 @@ fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "disconnect",
-            "Close a serial session",
+            "Close a serial session. Avoid disconnecting an existing shared user session ('local' / terminal-bound) unless explicitly asked.",
             object_schema(&[("session", "string")], &[]),
         ),
         tool(
@@ -573,17 +1034,24 @@ fn object_schema(properties: &[(&str, &str)], required: &[&str]) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::call_tool;
+    use super::{call_tool, McpState};
     use crate::config::Config;
     use crate::daemon::Daemon;
     use crate::model::QuickCommand;
     use serde_json::json;
+    use std::sync::Arc;
+    use tokio::sync::RwLock;
+
+    fn test_state(daemon: Daemon) -> McpState {
+        McpState::new(daemon, Arc::new(RwLock::new("test-token".to_string())))
+    }
 
     #[tokio::test]
     async fn mcp_sees_live_quick_command_updates() {
         let dir = tempfile::tempdir().unwrap();
         let cfg_path = dir.path().join("config.toml");
         let daemon = Daemon::with_config_path(Config::default(), Some(cfg_path));
+        let state = test_state(daemon.clone());
 
         daemon
             .upsert_quick_command(QuickCommand {
@@ -596,7 +1064,7 @@ mod tests {
             .await
             .unwrap();
 
-        let res = call_tool(&daemon, Some(json!({"name": "list_quick_cmds"})))
+        let res = call_tool(&state, Some(json!({"name": "list_quick_cmds"})))
             .await
             .unwrap();
         let commands = res["commands"].as_array().unwrap();
@@ -693,8 +1161,9 @@ mod tests {
     #[tokio::test]
     async fn mcp_connect_preserves_detailed_root_cause_error() {
         let daemon = Daemon::with_config_path(Config::default(), None);
+        let state = test_state(daemon);
         let err = call_tool(
-            &daemon,
+            &state,
             Some(json!({
                 "name": "connect",
                 "arguments": {"port": "COM254", "baudrate": 115200}
@@ -708,5 +1177,97 @@ mod tests {
             full.contains("not found") || full.contains("cannot find") || full.contains("os error"),
             "missing detailed OS error reason: {full}"
         );
+    }
+
+    #[tokio::test]
+    async fn mcp_reuses_active_terminal_session_and_detaches_alias_safely() {
+        use crate::model::SerialProfile;
+        use crate::session::Session;
+
+        let daemon = Daemon::with_config_path(Config::default(), None);
+        let sess = Session::test_dummy(
+            "local",
+            SerialProfile {
+                name: "COM8-debug".to_string(),
+                port: "COM8".to_string(),
+                baudrate: 921600,
+                newline: "\r".to_string(),
+                ..Default::default()
+            },
+        );
+        daemon.insert_test_session(sess).await;
+        let state = test_state(daemon.clone());
+
+        // Default `connect` with matching port reuses the live `local` session without error.
+        let res1 = call_tool(
+            &state,
+            Some(json!({
+                "name": "connect",
+                "arguments": {"port": "COM8", "baudrate": 115200}
+            })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res1["session"], "local");
+        assert_eq!(res1["port"], "COM8");
+        assert_eq!(res1["baudrate"], 921600);
+        assert_eq!(res1["reused"], true);
+        assert_eq!(res1["shared"], true);
+        assert!(res1["baudrate_note"].as_str().is_some());
+
+        // Calling `connect` with a custom session name binds an alias rather than failing or kicking.
+        let res2 = call_tool(
+            &state,
+            Some(json!({
+                "name": "connect",
+                "arguments": {"session": "agent-1", "port": "COM8"}
+            })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res2["session"], "local");
+        assert_eq!(res2["reused"], true);
+
+        let st = call_tool(
+            &state,
+            Some(json!({
+                "name": "get_status",
+                "arguments": {"session": "agent-1"}
+            })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st["port"], "COM8");
+        assert_eq!(st["state"], "connected");
+
+        // Disconnecting the agent's alias keeps the shared `local` session intact.
+        let disc = call_tool(
+            &state,
+            Some(json!({
+                "name": "disconnect",
+                "arguments": {"session": "agent-1"}
+            })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(disc["detached_alias"], true);
+        assert!(daemon.session("local").await.is_ok());
+
+        // Connecting a different port without `session` picks a distinct session ID instead of clobbering `local`.
+        let err = call_tool(
+            &state,
+            Some(json!({
+                "name": "connect",
+                "arguments": {"port": "COM254"}
+            })),
+        )
+        .await
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            !msg.contains("session already exists"),
+            "should allocate distinct session ID cleanly: {msg}"
+        );
+        assert!(daemon.session("local").await.is_ok());
     }
 }

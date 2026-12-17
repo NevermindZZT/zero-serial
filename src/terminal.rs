@@ -399,16 +399,58 @@ pub async fn run_bridge(
     // Subscribe to daemon events before initial connect so we catch SessionConnected
     let mut daemon_events = daemon.subscribe_events();
     let mut rx_forwarder: Option<JoinHandle<()>> = None;
+    let mut bound_profile: Option<SerialProfile> = None;
+    let mut is_connected = false;
+    let mut can_quick_reconnect = false;
+    let mut reconnect_in_flight = false;
+    let mut hinted_since_disconnect = false;
+    let (reconnect_tx, mut reconnect_rx) =
+        mpsc::channel::<std::result::Result<(), (SerialProfile, String)>>(4);
 
     if let Some(profile) = initial_profile {
-        if let Err(err) = daemon.connect(Some(session.clone()), profile).await {
-            notify(&out_tx, &format!("Connect failed: {err}")).await;
+        bound_profile = Some(profile.clone());
+        if let Err(err) = daemon.connect(Some(session.clone()), profile.clone()).await {
+            can_quick_reconnect = true;
+            wt::set_terminal_title(&format!("zero-serial · Disconnected ({})", profile.port));
+            notify_colored(
+                &out_tx,
+                "\x1b[33m",
+                &format!(
+                    "Connect failed ({} @ {}): {err:#}",
+                    profile.port, profile.baudrate
+                ),
+            )
+            .await;
+            notify(
+                &out_tx,
+                "Press Enter to quick-reconnect, or Ctrl+O to change port",
+            )
+            .await;
         }
     } else if cfg.serial.auto_connect {
         if let Some(default_name) = &cfg.serial.default_profile {
             if let Some(profile) = cfg.profile(default_name) {
-                if let Err(err) = daemon.connect(Some(session.clone()), profile).await {
-                    notify(&out_tx, &format!("Auto-connect failed: {err}")).await;
+                bound_profile = Some(profile.clone());
+                if let Err(err) = daemon.connect(Some(session.clone()), profile.clone()).await {
+                    can_quick_reconnect = true;
+                    wt::set_terminal_title(&format!(
+                        "zero-serial · Disconnected ({})",
+                        profile.port
+                    ));
+                    notify_colored(
+                        &out_tx,
+                        "\x1b[33m",
+                        &format!(
+                            "Auto-connect failed ({} @ {}): {err:#}",
+                            profile.port, profile.baudrate
+                        ),
+                    )
+                    .await;
+                    notify(
+                        &out_tx,
+                        "Press Enter to quick-reconnect, or Ctrl+O to change port",
+                    )
+                    .await;
                 }
             }
         }
@@ -462,11 +504,7 @@ pub async fn run_bridge(
                 Ok(Err(err)) => {
                     if !notified_unconnected {
                         notified_unconnected = true;
-                        notify(
-                            &tx_out,
-                            &format!("Not connected ({err}); press Ctrl+O to connect"),
-                        )
-                        .await;
+                        notify(&tx_out, &format!("TX aborted ({err})")).await;
                     }
                 }
                 Err(_) => {
@@ -523,7 +561,13 @@ pub async fn run_bridge(
                         port,
                         baudrate,
                         highlight_preset,
+                        profile,
                     }) if ev_sess == session => {
+                        bound_profile = Some(profile);
+                        is_connected = true;
+                        can_quick_reconnect = false;
+                        reconnect_in_flight = false;
+                        hinted_since_disconnect = false;
                         if let Some(task) = rx_forwarder.take() {
                             task.abort();
                         }
@@ -544,19 +588,69 @@ pub async fn run_bridge(
                         };
                         notify(&out_tx, &format!("Connected {port} @ {baudrate}{hl_tag}")).await;
                     }
-                    Ok(DaemonEvent::SessionDisconnected { session: ev_sess }) if ev_sess == session => {
+                    Ok(DaemonEvent::SessionDisconnected {
+                        session: ev_sess,
+                        unexpected,
+                        reason,
+                        port,
+                        profile_name,
+                    }) if ev_sess == session => {
                         if let Some(task) = rx_forwarder.take() {
                             task.abort();
                         }
                         let _ = out_tx.send(OutItem::SetHighlighter(None)).await;
-                        wt::set_terminal_title("zero-serial · Disconnected");
-                        notify(&out_tx, "Disconnected").await;
+                        is_connected = false;
+                        reconnect_in_flight = false;
+                        hinted_since_disconnect = false;
+                        if unexpected {
+                            can_quick_reconnect = bound_profile.is_some();
+                            let port_label = port
+                                .as_deref()
+                                .or_else(|| bound_profile.as_ref().map(|p| p.port.as_str()))
+                                .unwrap_or("serial");
+                            let baud_label = bound_profile
+                                .as_ref()
+                                .map(|p| format!(" @ {}", p.baudrate))
+                                .unwrap_or_default();
+                            let title_prefix = profile_name
+                                .as_deref()
+                                .filter(|n| !matches!(*n, "" | "manual" | "cli" | "local"))
+                                .unwrap_or("zero-serial");
+                            wt::set_terminal_title(&format!(
+                                "{title_prefix} · Disconnected ({port_label})"
+                            ));
+                            let reason_text = reason
+                                .as_deref()
+                                .unwrap_or("serial port disconnected unexpectedly");
+                            notify_colored(
+                                &out_tx,
+                                "\x1b[31m",
+                                &format!(
+                                    "Serial disconnected abnormally ({port_label}{baud_label}): {reason_text}"
+                                ),
+                            )
+                            .await;
+                            if can_quick_reconnect {
+                                notify(
+                                    &out_tx,
+                                    "Press Enter to quick-reconnect, or Ctrl+O to change port",
+                                )
+                                .await;
+                            }
+                        } else {
+                            can_quick_reconnect = false;
+                            wt::set_terminal_title("zero-serial · Disconnected");
+                            notify(&out_tx, "Disconnected").await;
+                        }
                     }
                     Ok(DaemonEvent::ConfigUpdated) => {
                         let compiled = daemon.resolve_session_highlighter(&session).await;
                         let _ = out_tx.send(OutItem::SetHighlighter(compiled)).await;
                     }
-                    Ok(DaemonEvent::Notice { text }) => {
+                    Ok(DaemonEvent::Notice {
+                        session: ev_sess,
+                        text,
+                    }) if ev_sess.as_deref().is_none_or(|s| s == session) => {
                         notify(&out_tx, &text).await;
                     }
                     Ok(_) => {}
@@ -565,6 +659,27 @@ pub async fn run_bridge(
                         exit_err = Some(anyhow::anyhow!("daemon event channel closed unexpectedly"));
                         break;
                     }
+                }
+            }
+            Some(rec_res) = reconnect_rx.recv() => {
+                reconnect_in_flight = false;
+                if let Err((prof, err_msg)) = rec_res {
+                    can_quick_reconnect = bound_profile.is_some();
+                    hinted_since_disconnect = false;
+                    notify_colored(
+                        &out_tx,
+                        "\x1b[31m",
+                        &format!(
+                            "Reconnect failed ({} @ {}): {err_msg}",
+                            prof.port, prof.baudrate
+                        ),
+                    )
+                    .await;
+                    notify(
+                        &out_tx,
+                        "Press Enter to retry, or Ctrl+O to change port",
+                    )
+                    .await;
                 }
             }
             key = key_rx.recv() => {
@@ -648,6 +763,49 @@ pub async fn run_bridge(
                     }
                     _ => {}
                 }
+                if !is_connected {
+                    if can_quick_reconnect {
+                        if is_quick_reconnect_key(&key) {
+                            if !reconnect_in_flight {
+                                if let Some(prof) = bound_profile.clone() {
+                                    reconnect_in_flight = true;
+                                    notify(
+                                        &out_tx,
+                                        &format!("Reconnecting {} @ {}...", prof.port, prof.baudrate),
+                                    )
+                                    .await;
+                                    let rec_daemon = daemon.clone();
+                                    let rec_session = session.clone();
+                                    let rec_tx = reconnect_tx.clone();
+                                    tokio::spawn(async move {
+                                        let res = rec_daemon
+                                            .connect(Some(rec_session), prof.clone())
+                                            .await;
+                                        let _ = rec_tx
+                                            .send(match res {
+                                                Ok(_) => Ok(()),
+                                                Err(err) => Err((prof, format!("{err:#}"))),
+                                            })
+                                            .await;
+                                    });
+                                }
+                            }
+                            continue;
+                        }
+                        if !hinted_since_disconnect {
+                            hinted_since_disconnect = true;
+                            notify(
+                                &out_tx,
+                                "Serial disconnected; press Enter to quick-reconnect or Ctrl+O to connect",
+                            )
+                            .await;
+                        }
+                    } else if !hinted_since_disconnect {
+                        hinted_since_disconnect = true;
+                        notify(&out_tx, "Not connected; press Ctrl+O to connect").await;
+                    }
+                    continue;
+                }
                 let Some(bytes) = key_to_bytes(key.code, key.modifiers) else {
                     continue;
                 };
@@ -712,8 +870,24 @@ fn spawn_rx_forwarder(
     })
 }
 
+fn is_quick_reconnect_key(key: &crossterm::event::KeyEvent) -> bool {
+    let blocked_mods = key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+    !blocked_mods
+        && matches!(
+            key.code,
+            KeyCode::Enter | KeyCode::Char('\r') | KeyCode::Char('\n')
+        )
+}
+
 async fn notify(out_tx: &mpsc::Sender<OutItem>, msg: &str) {
     let line = format!("\r\n[zst] {msg}\r\n");
+    let _ = out_tx.send(OutItem::Raw(line.into_bytes())).await;
+}
+
+async fn notify_colored(out_tx: &mpsc::Sender<OutItem>, ansi_prefix: &str, msg: &str) {
+    let line = format!("\r\n{ansi_prefix}[zst] {msg}\x1b[0m\r\n");
     let _ = out_tx.send(OutItem::Raw(line.into_bytes())).await;
 }
 
@@ -781,6 +955,29 @@ pub async fn run(endpoint: &IpcEndpoint, session: String) -> Result<()> {
                     if output_sender.send(notice.into_bytes()).await.is_err() {
                         reader_stop.store(true, Ordering::Release);
                         break;
+                    }
+                } else if event.event == "disconnected" {
+                    let reason = event
+                        .reason
+                        .as_deref()
+                        .unwrap_or("serial port disconnected");
+                    let notice = if event.unexpected.unwrap_or(false) {
+                        format!(
+                            "\r\n\x1b[31m[zst] Serial disconnected abnormally: {reason}\x1b[0m\r\n"
+                        )
+                    } else {
+                        format!("\r\n[zst] Disconnected ({reason})\r\n")
+                    };
+                    let _ = output_sender.send(notice.into_bytes()).await;
+                    reader_stop.store(true, Ordering::Release);
+                    break;
+                } else if event.event == "notice" {
+                    if let Some(msg) = event.reason {
+                        let notice = format!("\r\n[zst] {msg}\r\n");
+                        if output_sender.send(notice.into_bytes()).await.is_err() {
+                            reader_stop.store(true, Ordering::Release);
+                            break;
+                        }
                     }
                 }
             } else if let Ok(response) = serde_json::from_value::<IpcResponse>(value) {
@@ -990,8 +1187,32 @@ fn expect_ok(value: serde_json::Value, operation: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{key_to_bytes, ConsoleUtf8Buffer};
-    use crossterm::event::{KeyCode, KeyModifiers};
+    use super::{is_quick_reconnect_key, key_to_bytes, ConsoleUtf8Buffer};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    #[test]
+    fn quick_reconnect_triggers_only_on_unmodified_enter() {
+        assert!(is_quick_reconnect_key(&KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE
+        )));
+        assert!(is_quick_reconnect_key(&KeyEvent::new(
+            KeyCode::Char('\r'),
+            KeyModifiers::NONE
+        )));
+        assert!(!is_quick_reconnect_key(&KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::CONTROL
+        )));
+        assert!(!is_quick_reconnect_key(&KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::ALT
+        )));
+        assert!(!is_quick_reconnect_key(&KeyEvent::new(
+            KeyCode::Char('a'),
+            KeyModifiers::NONE
+        )));
+    }
 
     #[test]
     fn encodes_alt_and_ctrl_and_fn_keys() {
