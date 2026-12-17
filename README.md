@@ -1,6 +1,6 @@
 # zero-serial
 
-![Version](https://img.shields.io/badge/version-v0.1.0-0078D4?style=flat-square)
+![Version](https://img.shields.io/badge/version-v0.1.1-0078D4?style=flat-square)
 ![Rust](https://img.shields.io/badge/rust-2021-DEA584?style=flat-square&logo=rust&logoColor=white)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-4B5563?style=flat-square)
 ![MCP](https://img.shields.io/badge/MCP-HTTP%20JSON--RPC-10B981?style=flat-square)
