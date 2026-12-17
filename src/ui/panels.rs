@@ -1488,12 +1488,12 @@ pub fn render_settings_panel(
                     );
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if theme::accent_button(ui, &p, true, t.save_btn).clicked() || save_hotkey {
-                        if save_settings_draft(ctx, state, bridge).is_ok() {
-                            state.settings.feedback =
-                                i18n::tr(state.config.ui.language).saved_ok.to_string();
-                            state.settings.feedback_is_error = false;
-                        }
+                    if (theme::accent_button(ui, &p, true, t.save_btn).clicked() || save_hotkey)
+                        && save_settings_draft(ctx, state, bridge).is_ok()
+                    {
+                        state.settings.feedback =
+                            i18n::tr(state.config.ui.language).saved_ok.to_string();
+                        state.settings.feedback_is_error = false;
                     }
                     if ui.button(t.close_esc).clicked() {
                         action = PanelAction::Close;

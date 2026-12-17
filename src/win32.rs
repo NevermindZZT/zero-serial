@@ -309,11 +309,11 @@ mod imp {
             return 1.0;
         }
         unsafe {
-            let user32 = GetModuleHandleA(b"user32.dll\0".as_ptr().cast());
+            let user32 = GetModuleHandleA(c"user32.dll".as_ptr());
             if user32.is_null() {
                 return 1.0;
             }
-            let proc = GetProcAddress(user32, b"GetDpiForWindow\0".as_ptr().cast());
+            let proc = GetProcAddress(user32, c"GetDpiForWindow".as_ptr());
             if proc.is_null() {
                 return 1.0;
             }
@@ -456,14 +456,14 @@ mod imp {
     type DwmSetAttrFn = extern "system" fn(Hwnd, Dword, *const c_void, Dword) -> i32;
 
     unsafe fn resolve_dwm_set_attr() -> Option<DwmSetAttrFn> {
-        let mut dwmapi = GetModuleHandleA(b"dwmapi.dll\0".as_ptr().cast());
+        let mut dwmapi = GetModuleHandleA(c"dwmapi.dll".as_ptr());
         if dwmapi.is_null() {
-            dwmapi = LoadLibraryA(b"dwmapi.dll\0".as_ptr().cast());
+            dwmapi = LoadLibraryA(c"dwmapi.dll".as_ptr());
         }
         if dwmapi.is_null() {
             return None;
         }
-        let proc = GetProcAddress(dwmapi, b"DwmSetWindowAttribute\0".as_ptr().cast());
+        let proc = GetProcAddress(dwmapi, c"DwmSetWindowAttribute".as_ptr());
         if proc.is_null() {
             return None;
         }

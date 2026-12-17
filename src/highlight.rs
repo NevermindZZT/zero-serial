@@ -542,7 +542,7 @@ fn emit_text_segment(
     bytes: &[u8],
     alt_screen: bool,
     compiled: &CompiledHighlighter,
-    active_sgr: &mut Vec<u8>,
+    active_sgr: &[u8],
     out: &mut Vec<u8>,
 ) {
     if alt_screen || compiled.is_empty() {

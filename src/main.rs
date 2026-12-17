@@ -301,25 +301,23 @@ fn run_cli() -> Result<()> {
             .init();
     }
 
-    match cli.command {
-        Some(Command::Ui {
+    if let Some(Command::Ui {
+        session,
+        panel,
+        address,
+        token,
+        terminal_hwnd,
+        prewarm,
+    }) = cli.command
+    {
+        let endpoint = resolve_endpoint(address.as_deref(), token)?;
+        return ui::run_popup_host(
+            endpoint,
             session,
-            panel,
-            address,
-            token,
+            PopupPanel::from_name(&panel),
             terminal_hwnd,
             prewarm,
-        }) => {
-            let endpoint = resolve_endpoint(address.as_deref(), token)?;
-            return ui::run_popup_host(
-                endpoint,
-                session,
-                PopupPanel::from_name(&panel),
-                terminal_hwnd,
-                prewarm,
-            );
-        }
-        _ => {}
+        );
     }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -450,10 +448,12 @@ async fn async_main(command: Option<Command>) -> Result<()> {
             } else {
                 let port =
                     port.ok_or_else(|| anyhow::anyhow!("--port or --profile is required"))?;
-                let mut serial = SerialProfile::default();
-                serial.name = "cli".to_string();
-                serial.port = port;
-                serial.baudrate = baudrate;
+                let serial = SerialProfile {
+                    name: "cli".to_string(),
+                    port,
+                    baudrate,
+                    ..SerialProfile::default()
+                };
                 request.profile = Some(serial);
             }
             print_json(&ipc::request(&endpoint, request).await?)

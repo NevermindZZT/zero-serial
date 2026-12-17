@@ -3,18 +3,13 @@ use std::path::PathBuf;
 
 pub const DEFAULT_SESSION: &str = "local";
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ParityConfig {
+    #[default]
     None,
     Even,
     Odd,
-}
-
-impl Default for ParityConfig {
-    fn default() -> Self {
-        Self::None
-    }
 }
 
 impl ParityConfig {
@@ -27,18 +22,13 @@ impl ParityConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum FlowControlConfig {
+    #[default]
     None,
     Software,
     Hardware,
-}
-
-impl Default for FlowControlConfig {
-    fn default() -> Self {
-        Self::None
-    }
 }
 
 impl FlowControlConfig {
@@ -81,18 +71,13 @@ impl LogFormat {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum UiTheme {
+    #[default]
     WinUiDark,
     WinUiLight,
     TokyoNight,
-}
-
-impl Default for UiTheme {
-    fn default() -> Self {
-        Self::WinUiDark
-    }
 }
 
 impl UiTheme {
@@ -105,17 +90,12 @@ impl UiTheme {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum UiLanguage {
+    #[default]
     ZhCn,
     En,
-}
-
-impl Default for UiLanguage {
-    fn default() -> Self {
-        Self::ZhCn
-    }
 }
 
 impl UiLanguage {
